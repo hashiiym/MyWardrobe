@@ -15,7 +15,9 @@ import type {
 } from '@/types/wardrobe';
 
 export class StorageQuotaError extends Error {
-  constructor(message = 'Browser storage is full. Export a backup or remove unused garments.') {
+  constructor(
+    message = 'Browser storage is full. In Settings, clear the AI model cache or optimize wardrobe images without losing your clothes.'
+  ) {
     super(message);
     this.name = 'StorageQuotaError';
   }
@@ -43,6 +45,7 @@ export interface SaveGarmentInput {
   name: string;
   category: GarmentCategory;
   imageBlob: Blob;
+  thumbBlob?: Blob;
   width: number;
   height: number;
   cutoutStatus: 'transparent' | 'original';
@@ -170,6 +173,7 @@ export async function saveGarment(input: SaveGarmentInput): Promise<Garment> {
       name: input.name.trim().slice(0, 80) || 'Untitled Garment',
       category: input.category,
       imageBlob: input.imageBlob,
+      ...(input.thumbBlob ? { thumbBlob: input.thumbBlob } : {}),
       width: input.width,
       height: input.height,
       cutoutStatus: input.cutoutStatus,
@@ -619,4 +623,8 @@ export async function resetAll(): Promise<void> {
 
 export function __notifyRepoChangedForBackup(): void {
   notifyRepoChanged();
+}
+
+export function __notifyRepoChangedForStorage(): void {
+  notifyRepoChanged(['garments']);
 }

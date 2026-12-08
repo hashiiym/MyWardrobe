@@ -2,20 +2,21 @@
 
 ## RESUME HERE
 
-- **Last Completed Task:** **Phase 4D — Studio Swipe Performance & Animation Optimization** completed and verified (`SwipeDeck.tsx`, `StudioView.tsx`, `WardrobeSessionProvider.tsx`, `wardrobeRepo.ts`, `preloadCache.ts`, `tests/unit/storage.test.ts`, `tests/e2e/phase4d.spec.ts`, `IMPLEMENTATION.md`, `PROJECT_HANDOVER.md`). Changes are **staged/uncommitted pending owner approval to commit, push, and deploy**.
-- **Current Implementation Status:** Core app, camera capture, local background removal (`isnet_quint8` WASM + Cache Storage), fluid interruptible Studio swipe animations (with sliding-window `img.decode()` preloading, scoped IndexedDB reloads, coalesced settings writes, and revision-based Object URL caching), IndexedDB storage, harmony engine, weekly planner, PWA shell, and atomic distributed API quota are all implemented and verified against `next start`.
+- **Last Completed Task:** **Phase 4E — Outfit Preview Enhancement & Storage Optimization** completed and verified (`OutfitPreviewDialog.tsx`, `pipeline.ts`, `storageAudit.ts`, `SettingsView.tsx`, `wardrobeRepo.ts`, `backup.ts`, `WardrobeSessionProvider.tsx`, `SwipeDeck.tsx`, `WardrobeView.tsx`, `PlanView.tsx`, `AddGarmentView.tsx`, `wardrobe.ts`, `tests/unit/storage.test.ts`, `tests/e2e/phase4e.spec.ts`, `IMPLEMENTATION.md`, `PROJECT_HANDOVER.md`). Phase 4E changes are **uncommitted locally pending owner approval to commit, push, and deploy** (`main` currently at `fa51ae5`).
+- **Current Implementation Status:** Core app, camera capture, local background removal (`isnet_quint8` WASM + Cache Storage), fluid interruptible Studio swipe animations, ghost-mannequin 2.5D Outfit Preview, two-tier transparent WebP image storage (`<=768px` master + `<=300px` thumbnail), Settings storage breakdown + safe cleanup/optimization actions, IndexedDB storage, harmony engine, weekly planner, PWA shell, and atomic distributed API quota are all implemented and verified against `next start`.
 - **Remaining Limitations & Concerns:**
   1. **CSP `'unsafe-eval'` Concern (P1):** `next.config.ts` permits `'unsafe-eval'` + `blob:` in `script-src` so `onnxruntime-web` inside `@imgly/background-removal@1.7.0` can load its `blob:` glue and execute `new Function`. Future hardening should isolate segmentation in a dedicated worker or move to an ONNX runtime free of dynamic JS evaluation.
   2. **Background Removal Licensing Blocker (P1):** `@imgly/background-removal@1.7.0` is **AGPL-3.0** and retains a nested `zod@^3.23.8` (`GHSA-mrhx-c7xc-m3w5`); no `< 50 MB` commercially permissive garment ONNX weight alternative is approved yet (see Section 8).
-  3. **Physical-Device Matrix Pending (P1):** Live desktop/mobile background removal and 4×-CPU-throttled Chromium swipe benchmarks (`0/5 -> 5/5` rapid swipes registered, `0` dropped frames, `0` Object URL churn) passed; real physical Android Chrome / Android PWA / iOS Safari feel and live Vision API E2E remain for owner verification.
+  3. **3D Preview Scope (Informational):** Implemented lightweight 2.5D ghost-mannequin editorial composition rather than full interactive 3D/WebGL avatar rendering (deferred because 2D cutouts lack body meshes and full 3D adds disproportionate runtime weight).
+  4. **Physical-Device Matrix Pending (P1):** Real physical Android Chrome / Android PWA / iOS Safari feel and live Vision API E2E remain for owner verification.
 - **Relevant Source Files:**
+  - `src/components/studio/OutfitPreviewDialog.tsx` — ghost-mannequin 2.5D silhouette, spotlighting, real cutout layering
+  - `src/lib/storage/storageAudit.ts` & `src/components/settings/SettingsView.tsx` — storage breakdown (`Wardrobe images`, `Model cache`, `App cache`, `Other`), safe cache clearing, `Optimize Wardrobe` migration
+  - `src/lib/image/pipeline.ts` — `isnet_quint8` WASM, two-tier WebP compression (`768px` master + `300px` `thumbBlob`), `my-wardrobe-models-1.7.0` Cache Storage (model assets only)
   - `src/components/studio/SwipeDeck.tsx` & `src/lib/image/preloadCache.ts` — interruptible dual-layer swipe animation + bounded `img.decode()` sliding-window cache (`React.memo`)
   - `src/components/providers/WardrobeSessionProvider.tsx` & `src/lib/storage/wardrobeRepo.ts` — scoped change notifications, coalesced settings writes, revision-based Object URL cache
-  - `src/lib/image/pipeline.ts` — `isnet_quint8`, `withModelCacheFetch` (`my-wardrobe-models-1.7.0`, model assets only, never user photos), serialized queue, `90s` cold timeout, trim/800px PNG, alpha color extraction
-  - `src/components/scanner/AddGarmentView.tsx` — camera lifecycle (preserved), live progress stages, cancellation, review form
-  - `next.config.ts` & `public/sw.js` — security headers, CSP, versioned PWA service worker
-  - `src/app/api/scan-garment/route.ts` & `src/lib/vision/quota.ts` — optional server tagging & Upstash Lua quota
-- **Next Development Priorities:** Owner review & deploy Phase 4D → execute physical-device checklist (`IMPLEMENTATION.md`) on `https://mywardrobeos.vercel.app` → eliminate `'unsafe-eval'` via isolated worker or compatible ONNX runtime → resolve `@imgly/background-removal` AGPL-3.0 dependency upon owner decision.
+  - `src/components/scanner/AddGarmentView.tsx`, `next.config.ts`, `public/sw.js`, `src/app/api/scan-garment/route.ts`, `src/lib/vision/quota.ts`
+- **Next Development Priorities:** Owner review & deploy Phase 4E → execute physical-device checklist (`IMPLEMENTATION.md`) on `https://mywardrobeos.vercel.app` → eliminate `'unsafe-eval'` via isolated worker or compatible ONNX runtime → resolve `@imgly/background-removal` AGPL-3.0 dependency upon owner decision.
 
 ---
 
@@ -42,6 +43,7 @@
 | **Phase 4B.4 — Env & Privacy Docs** | `COMPLETED AND VERIFIED` | `.env.example` and `README.md` updated with Upstash Free Tier, Gemini/Groq model guidance, and Redis metadata privacy. |
 | **Phase 4C — Background Removal Repair & Speed** | `COMPLETED AND VERIFIED` | Fixed CSP (`blob:` + `'unsafe-eval'`), switched to `isnet_quint8` WASM, added Cache Storage caching (`my-wardrobe-models-1.7.0`, model assets only), session reuse, progress UI, and 90s timeout. Verified in live Chromium (`21.35s` desktop cold, `7.78s` desktop warm, `69.34s` mobile cold, zero console errors). |
 | **Phase 4D — Studio Swipe Performance** | `COMPLETED AND VERIFIED` | Removed 120ms pre-selection delay & `isAnimatingRef` drop lock; interruptible outgoing ghost + incoming spring (`420/32/0.78`), stable non-remounting `<img>`, bounded `img.decode()` preloading (`preloadCache.ts`), `React.memo` decks, scoped repo notifications, coalesced settings writes, and revision Object URL caching (`0/5 -> 5/5` rapid swipes, `0` dropped frames, `0` Object URL churn on 60 items). |
+| **Phase 4E — Preview & Storage Optimization** | `COMPLETED AND VERIFIED` | Ghost-mannequin 2.5D editorial `OutfitPreviewDialog`; audited ~60 MB storage (primarily `my-wardrobe-models-1.7.0`, zero original photos saved); two-tier transparent WebP (`<=768px` master + `<=300px` `thumbBlob`, ~86–89% byte reduction vs PNG); Settings storage breakdown + safe cache cleanup + `Optimize Wardrobe` migration + actionable `StorageQuotaError`. |
 | **Physical-Device End-to-End Sign-off** | `IMPLEMENTED BUT UNVERIFIED` | Headless CI passed; real Android Chrome, Android PWA, iOS Safari, and Windows webcam/segmentation benchmarks remain to be verified by/with owner. |
 
 ---
@@ -208,11 +210,11 @@ The current UI is **approved and frozen**. Preserve:
 
 | Check | Result | Scope / Conditions |
 |---|---|---|
-| `npm run typecheck` | **PASS** (0 errors) | Real (`tsc --noEmit` after Phase 4D) |
-| `npm run lint` | **PASS** (0 errors, 0 warnings) | Real (`eslint .` after Phase 4D) |
-| `npm test` (`vitest run`) | **PASS** (4 files, **23/23** tests) | Real (`fake-indexeddb` + scoped repo events, harmony, color clustering; mocked Upstash Lua `EVAL` & providers in `vision-api.test.ts`) |
-| `npm run build` | **PASS** (10 App Router routes) | Real (`next build` production bundle after Phase 4D) |
-| `npm run test:e2e` | **PASS** (**8/8** Playwright tests, `33.9s`) | Real production `next start`: `phase2`, `phase3`, `phase4`, and `phase4d` (rapid consecutive swipes, mid-flight reversals, incomplete drags, lock + Best Combo sync, zero Object URL churn, offline persistence) |
+| `npm run typecheck` | **PASS** (0 errors) | Real (`tsc --noEmit` after Phase 4E) |
+| `npm run lint` | **PASS** (0 errors, 0 warnings) | Real (`eslint .` after Phase 4E) |
+| `npm test` (`vitest run`) | **PASS** (4 files, **24/24** tests) | Real (`fake-indexeddb` + two-tier `thumbBlob`, backup exclusion, storage breakdown, quota message, scoped events, harmony, colors; mocked Upstash/providers) |
+| `npm run build` | **PASS** (10 App Router routes) | Real (`next build` production bundle after Phase 4E) |
+| `npm run test:e2e` | **PASS** (**10/10** Playwright tests, `27.0s`) | Real production `next start`: `phase2`, `phase3`, `phase4`, `phase4d`, and `phase4e` (ghost-mannequin preview, WebP two-tier upload, Settings breakdown, model cache clear, `Optimize Wardrobe` migration) |
 | **Studio Swipe Benchmark (4× CPU, 390px)** | **COMPLETED AND VERIFIED** | Baseline vs Optimized (`next start`): Demo rapid swipes `0/5 -> 5/5` registered (`02/06 -> 01/06`), `0` dropped frames (`6.93 ms` avg); 60-item IDB rapid swipes `1/5 -> 5/5` registered (`01/30 -> 06/30`), Object URL churn `60/60 -> 0/0`, `0` dropped frames (`7.06 ms` avg) |
 | **Live Camera (Physical Phone)** | **Confirmed by Owner** | Owner confirmed Phase 4B camera fix resolved black preview / Android issues |
 | **Live Background Removal (Local Prod)** | **COMPLETED AND VERIFIED** | Phase 4C verified in live Chromium against `next start` + real `staticimgly.com`: Desktop cold `21,350 ms` (`643×800` PNG, `392,194` alpha=0 pixels), Desktop warm Cache Storage `7,784 ms` (**2.74× faster**, `653×800` PNG, `385,790` alpha=0 pixels), Mobile `390×844` cold `69,339 ms`, `0` console/page errors. |

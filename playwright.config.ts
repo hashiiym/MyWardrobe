@@ -7,6 +7,7 @@ export default defineConfig({
   testDir: './tests/e2e',
   timeout: 90_000,
   fullyParallel: false,
+  workers: 3,
   retries: 0,
   use: {
     baseURL: process.env.QA_BASE_URL || 'http://127.0.0.1:3099',

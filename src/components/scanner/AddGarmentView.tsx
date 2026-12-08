@@ -688,6 +688,7 @@ export function AddGarmentView() {
         name: name.trim(),
         category,
         imageBlob: processed.imageBlob,
+        thumbBlob: processed.thumbBlob,
         width: processed.width,
         height: processed.height,
         cutoutStatus: processed.cutoutStatus,

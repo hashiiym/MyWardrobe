@@ -1,7 +1,8 @@
 import type { Undertone } from '@/types/wardrobe';
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB default cap
-export const MAX_OUTPUT_DIMENSION = 800;
+export const MAX_OUTPUT_DIMENSION = 768;
+export const THUMB_MAX_DIMENSION = 300;
 export const TAGGING_MAX_DIMENSION = 448;
 
 export type RemovalModelVariant = 'isnet_quint8' | 'isnet_fp16';
@@ -25,6 +26,7 @@ export interface RemovalProgressInfo {
 
 export interface ProcessedGarmentImage {
   imageBlob: Blob;
+  thumbBlob: Blob;
   width: number;
   height: number;
   cutoutStatus: 'transparent' | 'original';
@@ -556,6 +558,65 @@ async function withTimeout<T>(
   });
 }
 
+async function encodePreferredStorageBlob(
+  canvas: HTMLCanvasElement,
+  quality = 0.86
+): Promise<Blob> {
+  try {
+    const webp = await canvasToBlob(canvas, 'image/webp', quality);
+    if (webp.type === 'image/webp' && webp.size > 0) {
+      return webp;
+    }
+  } catch {
+    // Fallback to PNG below when WebP canvas encoding is unsupported
+  }
+  return await canvasToBlob(canvas, 'image/png');
+}
+
+async function createThumbnailFromCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  maxSide: number = THUMB_MAX_DIMENSION
+): Promise<Blob> {
+  const longest = Math.max(sourceCanvas.width, sourceCanvas.height);
+  const scale = longest > maxSide ? maxSide / longest : 1;
+  const w = Math.max(1, Math.round(sourceCanvas.width * scale));
+  const h = Math.max(1, Math.round(sourceCanvas.height * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable.');
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    return await encodePreferredStorageBlob(canvas, 0.82);
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
+/**
+ * Re-encodes an existing stored garment image into compressed WebP master + <=300px thumbnail
+ * while preserving transparency and aspect ratio.
+ */
+export async function reencodeStoredGarmentImages(inputBlob: Blob): Promise<{
+  imageBlob: Blob;
+  thumbBlob: Blob;
+  width: number;
+  height: number;
+}> {
+  const { canvas, width, height } = await decodeImageToCanvas(inputBlob, MAX_OUTPUT_DIMENSION);
+  try {
+    const [imageBlob, thumbBlob] = await Promise.all([
+      encodePreferredStorageBlob(canvas, 0.86),
+      createThumbnailFromCanvas(canvas, THUMB_MAX_DIMENSION),
+    ]);
+    return { imageBlob, thumbBlob, width, height };
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
 export async function processGarmentWithBackgroundRemoval(
   inputBlob: Blob,
   options?: {
@@ -645,13 +706,17 @@ export async function processGarmentWithBackgroundRemoval(
 
       const colorHex = extractDominantColor(ctx, trimmed.width, trimmed.height, true);
       const { colorName, undertone } = describeHexColor(colorHex);
-      const imageBlob = await canvasToBlob(trimmed.canvas, 'image/png');
-      const taggingBlob = await createTaggingCompositeBlob(trimmed.canvas);
+      const [imageBlob, thumbBlob, taggingBlob] = await Promise.all([
+        encodePreferredStorageBlob(trimmed.canvas, 0.86),
+        createThumbnailFromCanvas(trimmed.canvas, THUMB_MAX_DIMENSION),
+        createTaggingCompositeBlob(trimmed.canvas),
+      ]);
       const postProcessMs = Math.round(performance.now() - postStart);
       const totalMs = Math.round(performance.now() - totalStart);
 
       return {
         imageBlob,
+        thumbBlob,
         width: trimmed.width,
         height: trimmed.height,
         cutoutStatus: trimmed.hasAlphaTransparency ? 'transparent' : 'original',
@@ -684,11 +749,15 @@ export async function processOriginalGarmentFallback(
 
     const colorHex = extractDominantColor(ctx, width, height, false);
     const { colorName, undertone } = describeHexColor(colorHex);
-    const imageBlob = await canvasToBlob(canvas, 'image/png');
-    const taggingBlob = await createTaggingCompositeBlob(canvas);
+    const [imageBlob, thumbBlob, taggingBlob] = await Promise.all([
+      encodePreferredStorageBlob(canvas, 0.86),
+      createThumbnailFromCanvas(canvas, THUMB_MAX_DIMENSION),
+      createTaggingCompositeBlob(canvas),
+    ]);
 
     return {
       imageBlob,
+      thumbBlob,
       width,
       height,
       cutoutStatus: 'original',

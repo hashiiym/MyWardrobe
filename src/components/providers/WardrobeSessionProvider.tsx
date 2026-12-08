@@ -152,9 +152,19 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
   const [realWearEvents, setRealWearEvents] = useState<WearEvent[]>([]);
   const [realWeeks, setRealWeeks] = useState<Record<string, WeekPlan>>({});
 
-  // Object URL lifecycle cache: garmentId -> { revision, blob, url }
+  // Object URL lifecycle cache: garmentId -> { revision, blob, url, thumbBlob, thumbUrl }
   const objectUrlCacheRef = useRef<
-    Map<string, { revision: string; blob: Blob; url: string }>
+    Map<
+      string,
+      {
+        revision: string;
+        blob: Blob;
+        url: string;
+        thumbRevision?: string;
+        thumbBlob?: Blob;
+        thumbUrl?: string;
+      }
+    >
   >(new Map());
   const displayGarmentCacheRef = useRef<Map<string, DisplayGarment>>(new Map());
   const realSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
@@ -190,16 +200,25 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     for (const [id, entry] of cache.entries()) {
       if (!nextIds.has(id)) {
         const staleUrl = entry.url;
+        const staleThumbUrl = entry.thumbUrl;
         cache.delete(id);
         prevDisplay.delete(id);
-        window.setTimeout(() => URL.revokeObjectURL(staleUrl), 1000);
+        window.setTimeout(() => {
+          URL.revokeObjectURL(staleUrl);
+          if (staleThumbUrl) URL.revokeObjectURL(staleThumbUrl);
+        }, 1000);
       }
     }
 
     return raw.map((g) => {
       const revision = `${g.createdAt}:${g.imageBlob.size}:${g.imageBlob.type}:${g.width}x${g.height}`;
+      const thumbRevision = g.thumbBlob
+        ? `${g.createdAt}:${g.thumbBlob.size}:${g.thumbBlob.type}`
+        : undefined;
       const cached = cache.get(g.id);
       let url: string;
+      let thumbUrl: string | undefined;
+
       if (cached && (cached.blob === g.imageBlob || cached.revision === revision)) {
         url = cached.url;
         cached.blob = g.imageBlob;
@@ -209,12 +228,41 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
           window.setTimeout(() => URL.revokeObjectURL(oldUrl), 1000);
         }
         url = URL.createObjectURL(g.imageBlob);
-        cache.set(g.id, { revision, blob: g.imageBlob, url });
       }
+
+      if (g.thumbBlob) {
+        if (
+          cached?.thumbUrl &&
+          (cached.thumbBlob === g.thumbBlob || cached.thumbRevision === thumbRevision)
+        ) {
+          thumbUrl = cached.thumbUrl;
+          cached.thumbBlob = g.thumbBlob;
+        } else {
+          if (cached?.thumbUrl) {
+            const oldThumb = cached.thumbUrl;
+            window.setTimeout(() => URL.revokeObjectURL(oldThumb), 1000);
+          }
+          thumbUrl = URL.createObjectURL(g.thumbBlob);
+        }
+      } else if (cached?.thumbUrl) {
+        const oldThumb = cached.thumbUrl;
+        window.setTimeout(() => URL.revokeObjectURL(oldThumb), 1000);
+      }
+
+      cache.set(g.id, {
+        revision,
+        blob: g.imageBlob,
+        url,
+        thumbRevision,
+        thumbBlob: g.thumbBlob,
+        thumbUrl,
+      });
+
       const prev = prevDisplay.get(g.id);
       if (
         prev &&
         prev.imageUrl === url &&
+        prev.thumbUrl === thumbUrl &&
         prev.updatedAt === g.updatedAt &&
         prev.wearCount === g.wearCount &&
         prev.lastWornAt === g.lastWornAt &&
@@ -223,11 +271,13 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       ) {
         return prev;
       }
-      const { imageBlob: _omit, ...rest } = g;
+      const { imageBlob: _omit, thumbBlob: _omitThumb, ...rest } = g;
       void _omit;
+      void _omitThumb;
       const next: DisplayGarment = {
         ...rest,
         imageUrl: url,
+        ...(thumbUrl ? { thumbUrl } : {}),
         isDemo: false,
       };
       prevDisplay.set(g.id, next);
@@ -359,6 +409,7 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       unsub();
       for (const entry of cache.values()) {
         URL.revokeObjectURL(entry.url);
+        if (entry.thumbUrl) URL.revokeObjectURL(entry.thumbUrl);
       }
       cache.clear();
       displayCache.clear();

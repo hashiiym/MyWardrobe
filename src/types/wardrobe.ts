@@ -28,6 +28,7 @@ export interface Garment {
   name: string;
   category: GarmentCategory;
   imageBlob: Blob;
+  thumbBlob?: Blob;
   width: number;
   height: number;
   cutoutStatus: 'transparent' | 'original';
@@ -49,8 +50,9 @@ export interface Garment {
  * UI display garment used in Phase 1 / isolated Demo Mode (backed by URL instead of IndexedDB Blob).
  * In Phase 2, real garments stored in IndexedDB are adapted to object URLs cleanly and revoked on unmount.
  */
-export interface DisplayGarment extends Omit<Garment, 'imageBlob'> {
+export interface DisplayGarment extends Omit<Garment, 'imageBlob' | 'thumbBlob'> {
   imageUrl: string;
+  thumbUrl?: string;
   isDemo?: boolean;
 }
 

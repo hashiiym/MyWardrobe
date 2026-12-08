@@ -200,7 +200,8 @@ export async function exportBackup(): Promise<WardrobeBackupPayload> {
 
   const serializedGarments = await Promise.all(
     garments.map(async (g) => {
-      const { imageBlob, ...rest } = g;
+      const { imageBlob, thumbBlob: _omitThumb, ...rest } = g;
+      void _omitThumb;
       const mime = SUPPORTED_IMAGE_MIMES.includes(
         imageBlob.type as (typeof SUPPORTED_IMAGE_MIMES)[number]
       )

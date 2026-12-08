@@ -171,7 +171,7 @@ export function WardrobeView() {
               >
                 <div className="flex-1 flex items-center justify-center min-h-0">
                   <img
-                    src={item.imageUrl}
+                    src={item.thumbUrl ?? item.imageUrl}
                     alt={item.name}
                     loading="lazy"
                     decoding="async"

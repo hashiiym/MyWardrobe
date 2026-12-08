@@ -18,6 +18,8 @@ import {
   type RepoChangeScope,
 } from '@/lib/storage/wardrobeRepo';
 import { exportBackup, importBackup } from '@/lib/storage/backup';
+import { getStorageBreakdown } from '@/lib/storage/storageAudit';
+import { StorageQuotaError } from '@/lib/storage/wardrobeRepo';
 import { formatLocalDateKey, getMondayOfWeek } from '@/lib/dates';
 
 function makePngBlob(label = 'png'): Blob {
@@ -328,5 +330,45 @@ describe('wardrobeRepo & backup', () => {
     expect(events[3]).toEqual(['garments', 'settings', 'weeks']);
 
     unsub();
+  });
+
+  it('stores thumbBlob cleanly, excludes it from JSON backup, and computes wardrobe image breakdown', async () => {
+    const masterBlob = makePngBlob('master-data-payload');
+    const thumbBlob = makePngBlob('thumb');
+    const saved = await saveGarment({
+      name: 'Two-Tier Jacket',
+      category: 'top',
+      imageBlob: masterBlob,
+      thumbBlob,
+      width: 768,
+      height: 768,
+      cutoutStatus: 'transparent',
+      colorHex: '#243447',
+      colorName: 'Navy',
+      undertone: 'cool',
+      fabric: 'cotton',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'relaxed',
+      notes: '',
+    });
+
+    const items = await getAllGarments();
+    expect(items[0]!.thumbBlob?.size).toBe(thumbBlob.size);
+
+    const breakdown = await getStorageBreakdown();
+    expect(breakdown.garmentCount).toBe(1);
+    expect(breakdown.wardrobeImagesBytes).toBe(masterBlob.size + thumbBlob.size);
+
+    const backup = await exportBackup();
+    const exportedRecord = backup.garments.find((g) => g.id === saved.id) as Record<
+      string,
+      unknown
+    >;
+    expect(exportedRecord).toBeDefined();
+    expect('thumbBlob' in exportedRecord).toBe(false);
+
+    const quotaErr = new StorageQuotaError();
+    expect(quotaErr.message).toMatch(/model cache|optimize wardrobe/i);
   });
 });

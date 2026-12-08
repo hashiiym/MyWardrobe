@@ -237,13 +237,13 @@ export function PlanView() {
                   {hasPair && top && bottom ? (
                     <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                       <img
-                        src={top.imageUrl}
+                        src={top.thumbUrl ?? top.imageUrl}
                         alt={top.name}
                         className="h-12 w-12 object-contain shrink-0"
                       />
                       <Plus className="h-3 w-3 text-[#52525B] shrink-0" strokeWidth={1.5} />
                       <img
-                        src={bottom.imageUrl}
+                        src={bottom.thumbUrl ?? bottom.imageUrl}
                         alt={bottom.name}
                         className="h-12 w-12 object-contain shrink-0"
                       />

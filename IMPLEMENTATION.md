@@ -162,3 +162,35 @@
   - `npm run build`: **PASS** (10 App Router routes)
   - `npm run test:e2e`: **PASS** (**8/8** Playwright tests in `33.9s`)
   - **Physical-Device Note:** Benchmarks and E2E checks ran on Windows Chromium (`4×` CPU throttle emulated); physical Android/iOS touch latency still requires on-device owner verification.
+
+
+## Phase 4E — Outfit Preview Enhancement & Storage Optimization
+
+- **Outfit Preview Enhancement ([OutfitPreviewDialog.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/OutfitPreviewDialog.tsx)):**
+  - Implemented **Option 1 (Ghost-Mannequin / 2.5D Editorial Composition)** without AI-generated people or heavy WebGL/3D avatar dependencies (full interactive 3D avatar reconstruction deferred as future optional work because 2D cutouts lack body meshes/measurements and WebGL would degrade mobile load speed).
+  - Renders a monochrome sculptural SVG dress-form contour, radial studio spotlight halo, natural top-over-waistband overlap, soft studio floor shadow, compact colorway caption, subtle `motion` entrance (`useReducedMotion()` supported), and existing functional actions (`Save to Plan`, `Mark Worn`, `Refresh Best Combo`).
+
+- **Storage Audit Findings (Origin of ~60 MB Usage):**
+  - Audited IndexedDB + Cache Storage breakdown in [storageAudit.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/storage/storageAudit.ts):
+    1. **Model Cache (`my-wardrobe-models-1.7.0`):** Cached ONNX model + WASM runtime chunks (~50–55 MB) downloaded by `@imgly/background-removal` accounted for the vast majority of `navigator.storage.estimate()` usage.
+    2. **App Shell & Asset Caches (`my-wardrobe-shell-*`, `my-wardrobe-assets-*`):** PWA route/static assets (~3–5 MB).
+    3. **Original Uploaded Photos:** Confirmed **NOT stored** in IndexedDB (`sourceBlob` stays strictly in React review state during `/wardrobe/add` and is discarded on save/cancel).
+    4. **Stored Garment Images:** Previously stored single-tier `<= 800px` lossless PNGs (`~450–570 KB` per transparent garment cutout, larger for opaque fallback photos).
+
+- **Two-Tier WebP Storage Pipeline & Maintenance UX ([pipeline.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/image/pipeline.ts), [wardrobeRepo.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/storage/wardrobeRepo.ts), [WardrobeSessionProvider.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/providers/WardrobeSessionProvider.tsx), [backup.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/storage/backup.ts), [SettingsView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/settings/SettingsView.tsx)):**
+  - Master image downscaled before storage to `<= 768px` (`MAX_OUTPUT_DIMENSION = 768`) encoded as transparent WebP (`quality: 0.86`, PNG fallback if unsupported).
+  - Thumbnail (`thumbBlob`, `<= 300px`, transparent WebP `quality: 0.82`) stored optionally alongside master (no destructive IndexedDB schema bump required) and used via `thumbUrl ?? imageUrl` in [SwipeDeck.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/SwipeDeck.tsx), [WardrobeView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/wardrobe/WardrobeView.tsx), and [PlanView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/planner/PlanView.tsx) (`OutfitPreviewDialog` and `GarmentDetailView` still render the crisp `<= 768px` master).
+  - `exportBackup()` strips `thumbBlob` cleanly so JSON backups retain master compatibility.
+  - Added expandable Settings `Storage Usage` breakdown (`Wardrobe images`, `Model cache`, `App cache`, `Other / local data`, `Total used`) + note on browser/OS quota variance + safe actions (`Clear Model Cache` with confirmation, `Clear App Cache`, non-destructive `Optimize Wardrobe` migration) + actionable `StorageQuotaError` messaging.
+
+- **Measured PNG vs Two-Tier WebP Storage Savings (`next start`, Chromium):**
+  - `navy-shirt.png` (`768px` PNG: `563,767` bytes) → Master WebP `49,624` bytes + Thumb WebP `12,122` bytes = **`61,746` bytes (`89.0%` smaller)**
+  - `olive-shirt.png` (`768px` PNG: `569,628` bytes) → Master WebP `51,702` bytes + Thumb WebP `12,832` bytes = **`64,534` bytes (`88.7%` smaller)**
+  - `beige-cargo.png` (`768px` PNG: `451,860` bytes) → Master WebP `49,372` bytes + Thumb WebP `12,698` bytes = **`62,070` bytes (`86.3%` smaller)**
+
+- **Phase 4E Regression Check Results:**
+  - `npm run typecheck`: **PASS**
+  - `npm run lint`: **PASS**
+  - `npm test`: **PASS** (4 files, **24/24** unit tests)
+  - `npm run build`: **PASS** (10 App Router routes)
+  - `npm run test:e2e`: **PASS** (**10/10** Playwright tests in `27.0s`, including [phase4e.spec.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/tests/e2e/phase4e.spec.ts))

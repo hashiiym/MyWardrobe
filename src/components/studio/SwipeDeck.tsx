@@ -67,7 +67,7 @@ function SwipeDeckInner({
   );
   const currentItem = items[currentIndex] ?? null;
 
-  const itemUrls = useMemo(() => items.map((item) => item.imageUrl), [items]);
+  const itemUrls = useMemo(() => items.map((item) => item.thumbUrl ?? item.imageUrl), [items]);
 
   // Pre-decode current + adjacent garments (or full Demo set <= 12) before user swipes
   useEffect(() => {
@@ -278,7 +278,7 @@ function SwipeDeckInner({
         aria-label={`${categoryTitle} deck. ${currentItem?.name ?? ''}. Use left and right arrow keys to switch.`}
         tabIndex={0}
         onKeyDown={handleKeyDown}
-        className="relative w-full focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded-[22px]"
+        className="relative w-full overflow-x-clip focus:outline-none focus-visible:ring-2 focus-visible:ring-white/80 rounded-[22px]"
       >
         {/* Polite screen-reader live region */}
         <span className="sr-only" aria-live="polite">
@@ -357,7 +357,7 @@ function SwipeDeckInner({
             {/* Subtle neighboring silhouettes peeking behind on wide cards */}
             {prevItem && (
               <img
-                src={prevItem.imageUrl}
+                src={prevItem.thumbUrl ?? prevItem.imageUrl}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
@@ -367,7 +367,7 @@ function SwipeDeckInner({
             )}
             {nextItem && (
               <img
-                src={nextItem.imageUrl}
+                src={nextItem.thumbUrl ?? nextItem.imageUrl}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
@@ -379,7 +379,7 @@ function SwipeDeckInner({
             {/* Outgoing garment ghost layer during coordinated exit */}
             {outgoingItem && !prefersReducedMotion && (
               <motion.img
-                src={outgoingItem.imageUrl}
+                src={outgoingItem.thumbUrl ?? outgoingItem.imageUrl}
                 alt=""
                 aria-hidden="true"
                 draggable={false}
@@ -397,7 +397,7 @@ function SwipeDeckInner({
             {/* Stable non-remounting active garment image (pre-decoded via preloadDeckWindow) */}
             {currentItem && (
               <img
-                src={currentItem.imageUrl}
+                src={currentItem.thumbUrl ?? currentItem.imageUrl}
                 alt={currentItem.name}
                 draggable={false}
                 decoding="async"
@@ -471,7 +471,7 @@ function SwipeDeckInner({
                   >
                     <div className="h-24 w-full flex items-center justify-center">
                       <img
-                        src={item.imageUrl}
+                        src={item.thumbUrl ?? item.imageUrl}
                         alt={item.name}
                         className="h-full w-auto object-contain"
                       />

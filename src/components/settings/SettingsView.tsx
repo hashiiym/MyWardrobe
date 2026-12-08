@@ -21,6 +21,14 @@ import { BrandMark } from '@/components/brand/BrandMark';
 import { useWardrobeSession } from '@/components/providers/WardrobeSessionProvider';
 import { applyServiceWorkerUpdate } from '@/components/pwa/ServiceWorkerRegister';
 import { exportBackup, importBackup } from '@/lib/storage/backup';
+import {
+  clearModelCache,
+  clearTemporaryAppCache,
+  formatBytesCompact,
+  getStorageBreakdown,
+  optimizeWardrobeStorage,
+  type StorageBreakdown,
+} from '@/lib/storage/storageAudit';
 import { formatLocalDateKey } from '@/lib/dates';
 
 function subscribeOnline(callback: () => void) {
@@ -46,7 +54,12 @@ function subscribeUpdateState(callback: () => void) {
   };
 }
 
-type ConfirmAction = null | 'clear_wear' | 'reset_all' | { type: 'import'; json: string };
+type ConfirmAction =
+  | null
+  | 'clear_wear'
+  | 'reset_all'
+  | 'clear_model_cache'
+  | { type: 'import'; json: string };
 
 export function SettingsView() {
   const {
@@ -60,6 +73,8 @@ export function SettingsView() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [storageEstimate, setStorageEstimate] = useState<string>('Checking...');
+  const [storageBreakdown, setStorageBreakdown] = useState<StorageBreakdown | null>(null);
+  const [storageDetailsOpen, setStorageDetailsOpen] = useState(false);
   const [persistedStorage, setPersistedStorage] = useState<'granted' | 'default' | 'unsupported'>(
     'default'
   );
@@ -95,33 +110,38 @@ export function SettingsView() {
   );
 
   const refreshStorageEstimate = () => {
-    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
-      navigator.storage
-        .estimate()
-        .then((est) => {
-          const usedMb = ((est.usage ?? 0) / (1024 * 1024)).toFixed(1);
-          setStorageEstimate(`${usedMb} MB used`);
-        })
-        .catch(() => setStorageEstimate('Unavailable'));
-    }
+    void getStorageBreakdown()
+      .then((breakdown) => {
+        setStorageBreakdown(breakdown);
+        setStorageEstimate(`${formatBytesCompact(breakdown.totalUsedBytes)} used`);
+      })
+      .catch(() => setStorageEstimate('Unavailable'));
   };
 
   useEffect(() => {
-    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
-      navigator.storage
-        .estimate()
-        .then((est) => {
-          const usedMb = ((est.usage ?? 0) / (1024 * 1024)).toFixed(1);
-          setStorageEstimate(`${usedMb} MB used`);
-        })
-        .catch(() => setStorageEstimate('Unavailable'));
-    }
+    let active = true;
+    void getStorageBreakdown()
+      .then((breakdown) => {
+        if (!active) return;
+        setStorageBreakdown(breakdown);
+        setStorageEstimate(`${formatBytesCompact(breakdown.totalUsedBytes)} used`);
+      })
+      .catch(() => {
+        if (active) setStorageEstimate('Unavailable');
+      });
     if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
       navigator.storage
         .persisted()
-        .then((granted) => setPersistedStorage(granted ? 'granted' : 'default'))
-        .catch(() => setPersistedStorage('unsupported'));
+        .then((granted) => {
+          if (active) setPersistedStorage(granted ? 'granted' : 'default');
+        })
+        .catch(() => {
+          if (active) setPersistedStorage('unsupported');
+        });
     }
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -208,6 +228,9 @@ export function SettingsView() {
       } else if (confirmAction === 'reset_all') {
         await resetAllLocalData();
         showStatusBanner('All local data reset.');
+      } else if (confirmAction === 'clear_model_cache') {
+        await clearModelCache();
+        showStatusBanner('Background-removal model cache cleared.');
       } else if (confirmAction.type === 'import') {
         const res = await importBackup(confirmAction.json);
         showStatusBanner(
@@ -220,6 +243,38 @@ export function SettingsView() {
     } finally {
       setBusy(false);
       setConfirmAction(null);
+    }
+  };
+
+  const handleClearAppCache = async () => {
+    setBusy(true);
+    try {
+      await clearTemporaryAppCache();
+      refreshStorageEstimate();
+      showStatusBanner('Temporary app cache cleared.');
+    } catch (err) {
+      showStatusBanner(err instanceof Error ? err.message : 'Unable to clear app cache.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOptimizeWardrobe = async () => {
+    setBusy(true);
+    try {
+      const res = await optimizeWardrobeStorage();
+      refreshStorageEstimate();
+      if (res.optimizedCount === 0) {
+        showStatusBanner('Wardrobe images are already optimized.');
+      } else {
+        showStatusBanner(
+          `Optimized ${res.optimizedCount} garment${res.optimizedCount === 1 ? '' : 's'} (saved ${formatBytesCompact(res.savedBytes)}).`
+        );
+      }
+    } catch (err) {
+      showStatusBanner(err instanceof Error ? err.message : 'Optimization failed.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -337,12 +392,97 @@ export function SettingsView() {
               <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
             </button>
 
-            <div className="px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3">
-              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
-                <HardDrive className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
-                Storage Usage
-              </span>
-              <span className="text-xs text-[#A1A1AA] font-mono">{storageEstimate}</span>
+            <div>
+              <button
+                type="button"
+                onClick={() => {
+                  setStorageDetailsOpen((v) => !v);
+                  refreshStorageEstimate();
+                }}
+                aria-expanded={storageDetailsOpen}
+                className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                  <HardDrive className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                  Storage Usage
+                </span>
+                <span className="text-xs text-[#A1A1AA] font-mono">{storageEstimate}</span>
+              </button>
+
+              {storageDetailsOpen && (
+                <div className="px-4 pb-4 pt-1 space-y-3 border-t border-white/[0.06] bg-white/[0.015]">
+                  <dl className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                      <dt>
+                        Wardrobe images ({storageBreakdown?.garmentCount ?? 0} item
+                        {storageBreakdown?.garmentCount === 1 ? '' : 's'})
+                      </dt>
+                      <dd className="font-mono text-[#E7E5E4]">
+                        {formatBytesCompact(storageBreakdown?.wardrobeImagesBytes ?? 0)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                      <dt>Model cache</dt>
+                      <dd className="font-mono text-[#E7E5E4]">
+                        {formatBytesCompact(storageBreakdown?.modelCacheBytes ?? 0)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                      <dt>App cache</dt>
+                      <dd className="font-mono text-[#E7E5E4]">
+                        {formatBytesCompact(storageBreakdown?.appCacheBytes ?? 0)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between text-[#A1A1AA]">
+                      <dt>Other / local data</dt>
+                      <dd className="font-mono text-[#E7E5E4]">
+                        {formatBytesCompact(storageBreakdown?.otherLocalDataBytes ?? 0)}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between pt-1.5 border-t border-white/[0.06] text-[#FAFAFA] font-medium">
+                      <dt>Total used</dt>
+                      <dd className="font-mono">
+                        {formatBytesCompact(storageBreakdown?.totalUsedBytes ?? 0)}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
+                    Cached background-removal AI model &amp; WASM assets (~50 MB) often account for
+                    most storage usage. Browser storage limits vary by browser, OS, and available
+                    device space.
+                  </p>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || (storageBreakdown?.modelCacheBytes ?? 0) === 0}
+                      onClick={() => setConfirmAction('clear_model_cache')}
+                      className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-40 text-[11px] text-[#FAFAFA] cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      Clear Model Cache
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || (storageBreakdown?.appCacheBytes ?? 0) === 0}
+                      onClick={() => void handleClearAppCache()}
+                      className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-40 text-[11px] text-[#FAFAFA] cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      Clear App Cache
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy || (storageBreakdown?.garmentCount ?? 0) === 0}
+                      onClick={() => void handleOptimizeWardrobe()}
+                      className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-40 text-[11px] text-[#FAFAFA] cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {(storageBreakdown?.optimizableCount ?? 0) > 0
+                        ? `Optimize Wardrobe (${storageBreakdown?.optimizableCount})`
+                        : 'Optimize Wardrobe'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             <button
@@ -462,14 +602,18 @@ export function SettingsView() {
                 ? 'Clear wear history?'
                 : confirmAction === 'reset_all'
                   ? 'Reset all local data?'
-                  : 'Replace local data with backup?'}
+                  : confirmAction === 'clear_model_cache'
+                    ? 'Clear AI model cache?'
+                    : 'Replace local data with backup?'}
             </h2>
             <p className="text-xs text-[#A1A1AA] leading-relaxed">
               {confirmAction === 'clear_wear'
                 ? 'This resets garment wear counts and removes all logged wear dates while keeping your clothes.'
                 : confirmAction === 'reset_all'
                   ? 'This permanently deletes all saved garments, weekly plans, wear history, and settings from this browser.'
-                  : 'Importing this backup replaces your current local garments, weekly plans, and wear history after validating the file.'}
+                  : confirmAction === 'clear_model_cache'
+                    ? 'This frees ~50 MB of cached background-removal model files. Your clothes stay untouched, and the model re-downloads automatically if needed.'
+                    : 'Importing this backup replaces your current local garments, weekly plans, and wear history after validating the file.'}
             </p>
             <div className="flex items-center gap-2.5">
               <button
