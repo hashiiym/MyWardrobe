@@ -63,7 +63,8 @@ export type MarkWornResult =
   | { status: 'already_recorded'; event: WearEvent }
   | { status: 'conflict'; existing: WearEvent };
 
-type RepoListener = () => void;
+export type RepoChangeScope = 'garments' | 'settings' | 'weeks' | 'wearEvents' | 'all';
+type RepoListener = (scopes: ReadonlySet<RepoChangeScope>) => void;
 const listeners = new Set<RepoListener>();
 
 export function subscribeRepoChanges(listener: RepoListener): () => void {
@@ -73,9 +74,12 @@ export function subscribeRepoChanges(listener: RepoListener): () => void {
   };
 }
 
-function notifyRepoChanged(): void {
+function notifyRepoChanged(
+  scope: RepoChangeScope | RepoChangeScope[] = 'all'
+): void {
+  const scopes = new Set(Array.isArray(scope) ? scope : [scope]);
   for (const listener of listeners) {
-    listener();
+    listener(scopes);
   }
 }
 
@@ -183,19 +187,22 @@ export async function saveGarment(input: SaveGarmentInput): Promise<Garment> {
       updatedAt: now,
     };
 
+    let settingsTouched = false;
     await db.transaction('rw', db.garments, db.settings, async () => {
       await db.garments.put(garment);
       const settings = (await db.settings.get('local')) ?? { ...DEFAULT_SETTINGS };
       if (garment.category === 'top' && !settings.selectedTopId) {
         settings.selectedTopId = garment.id;
+        settingsTouched = true;
         await db.settings.put(settings);
       } else if (garment.category === 'bottom' && !settings.selectedBottomId) {
         settings.selectedBottomId = garment.id;
+        settingsTouched = true;
         await db.settings.put(settings);
       }
     });
 
-    notifyRepoChanged();
+    notifyRepoChanged(settingsTouched ? ['garments', 'settings'] : ['garments']);
     return garment;
   } catch (err) {
     wrapStorageError(err);
@@ -207,12 +214,14 @@ export async function updateGarment(id: string, patch: UpdateGarmentPatch): Prom
     const db = getDb();
     let updated: Garment | null = null;
 
+    let categoryWasChanged = false;
     await db.transaction('rw', db.garments, db.weeks, db.settings, async () => {
       const existing = await db.garments.get(id);
       if (!existing) return;
 
       const categoryChanged =
         patch.category !== undefined && patch.category !== existing.category;
+      categoryWasChanged = categoryChanged;
 
       updated = {
         ...existing,
@@ -267,7 +276,11 @@ export async function updateGarment(id: string, patch: UpdateGarmentPatch): Prom
       }
     });
 
-    if (updated) notifyRepoChanged();
+    if (updated) {
+      notifyRepoChanged(
+        categoryWasChanged ? ['garments', 'settings', 'weeks'] : ['garments']
+      );
+    }
     return updated;
   } catch (err) {
     wrapStorageError(err);
@@ -326,7 +339,7 @@ export async function deleteGarment(id: string): Promise<void> {
       }
     });
 
-    notifyRepoChanged();
+    notifyRepoChanged(['garments', 'settings', 'weeks']);
   } catch (err) {
     wrapStorageError(err);
   }
@@ -391,7 +404,7 @@ export async function saveWeekPlan(plan: WeekPlan): Promise<WeekPlan> {
       await db.weeks.put(savedPlan);
     });
 
-    notifyRepoChanged();
+    notifyRepoChanged(['weeks']);
     return savedPlan;
   } catch (err) {
     wrapStorageError(err);
@@ -487,7 +500,7 @@ export async function markWorn(params: {
     if (!result) {
       throw new Error('Unable to record wear event.');
     }
-    notifyRepoChanged();
+    notifyRepoChanged(['wearEvents', 'garments', 'weeks']);
     return result;
   } catch (err) {
     wrapStorageError(err);
@@ -524,7 +537,7 @@ export async function undoWear(dateKeyOrEventId: string): Promise<boolean> {
       await rebuildWearStatsInTx();
     });
 
-    if (removed) notifyRepoChanged();
+    if (removed) notifyRepoChanged(['wearEvents', 'garments', 'weeks']);
     return removed;
   } catch (err) {
     wrapStorageError(err);
@@ -558,7 +571,7 @@ export async function saveSettings(
       await db.settings.put(next);
     });
 
-    notifyRepoChanged();
+    notifyRepoChanged(['settings']);
     return next;
   } catch (err) {
     wrapStorageError(err);
@@ -581,7 +594,7 @@ export async function clearWearHistory(): Promise<void> {
       }
       await rebuildWearStatsInTx();
     });
-    notifyRepoChanged();
+    notifyRepoChanged(['wearEvents', 'garments', 'weeks']);
   } catch (err) {
     wrapStorageError(err);
   }

@@ -129,3 +129,36 @@
   - Desktop Second Scan (after full `page.goto`, warm Cache Storage): `7,784 ms` (**2.74× faster**, `653×800` `image/png`, `385,790` transparent pixels, `100,808` opaque garment pixels).
   - Mobile Viewport (`390×844`, fresh isolated context, cold download): `69,339 ms`.
   - Zero console errors and zero page errors across all benchmark runs.
+
+
+## Phase 4D — Studio Swipe Performance & Animation Optimization
+
+- **Confirmed Causes of Swipe Lag:**
+  1. `SwipeDeck.tsx` ran a `120 ms` exit animation before updating selection, held `isAnimatingRef = true` through the full exit + spring settle (silently dropping rapid consecutive swipes), reset `dragX` in `useEffect([selectedId])`, and remounted `<motion.img key={currentItem.id}>` with a `200 ms` fade/scale and frame-by-frame `drop-shadow` compositing.
+  2. `wardrobeRepo.ts` emitted untyped notifications causing `WardrobeSessionProvider.tsx` to reload all garments, settings, wear events, and weeks from IndexedDB on every single garment swipe.
+  3. `WardrobeSessionProvider.tsx` compared cached Object URLs via `cached.blob === g.imageBlob`, which was `false` for newly deserialized IndexedDB `Blob` objects—destroying and recreating all Object URLs (`60` created / `60` revoked on one swipe in a 60-item wardrobe).
+  4. Closed dialogs (`PlanWearSheet` / `OutfitPreviewDialog`) remained mounted and subscribed to session state during ordinary swipes, and adjacent garment images were not pre-decoded via `HTMLImageElement.decode()`.
+
+- **Implemented Optimizations & Files Modified:**
+  - [SwipeDeck.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/SwipeDeck.tsx): Wrapped in `React.memo`; removed `isAnimatingRef` gesture lockout and `key={currentItem.id}` image remounting; commits logical selection synchronously on release while coordinating an interruptible dual-layer transition (outgoing ghost glide/fade + incoming GPU-composited spring `stiffness: 420, damping: 32, mass: 0.78`, finger tracking, tilt rotation, fanned back cards, Best Combo directional settle, and reduced-motion support preserved).
+  - [preloadCache.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/image/preloadCache.ts): Bounded (`24`-entry) `HTMLImageElement.decode()` LRU cache preloading all items for Demo Mode (`<= 12`) and a sliding window (`-2..+3`) for large wardrobes.
+  - [WardrobeSessionProvider.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/providers/WardrobeSessionProvider.tsx): Content-revision Object URL caching (`createdAt:size:type:dims`), reference-stable `DisplayGarment` objects and `Demo` arrays, targeted store reloads (`RepoChangeScope`), stale async `getSettings()` protection (`localSettingsVersionRef`), and `120 ms` coalesced non-blocking settings writes flushed on `visibilitychange` / `pagehide`.
+  - [wardrobeRepo.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/storage/wardrobeRepo.ts): Scoped `subscribeRepoChanges(scopes)` (`garments`, `settings`, `weeks`, `wearEvents`, `all`).
+  - [StudioView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/StudioView.tsx): Conditional rendering when `previewOpen`/`planWearOpen` are active and stabilized handlers so inactive dialogs do not subscribe or re-render during swipes.
+  - [storage.test.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/tests/unit/storage.test.ts) & [phase4d.spec.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/tests/e2e/phase4d.spec.ts): Unit tests for scoped repo events + E2E tests for rapid consecutive swipes, mid-animation reversals, incomplete drag snap-back, lock/Best Combo sync, zero Object URL churn, offline reload persistence, and zero vision API calls.
+
+- **Measured Before vs After Benchmarks (Headless Chromium, 390×844 Mobile Viewport, 4× CPU Throttling, `next start`):**
+  - **Demo Mode (`01–06` tops, 5 rapid consecutive swipes 110ms apart):**
+    - Baseline: Single-swipe release latency `231 ms`; Rapid consecutive swipes `02 / 06 -> 02 / 06` (**0/5 registered — all 5 dropped**); `1` dropped frame on single swipe.
+    - Optimized: Single-swipe harness latency `155 ms`; Rapid consecutive swipes `02 / 06 -> 01 / 06` (**5/5 registered = 100%**); **`0` dropped frames** across `349` animation frames (`6.93 ms` avg frame duration).
+  - **Large Personal Wardrobe (`60` garments seeded in IndexedDB, 1 swipe + 4 consecutive swipes 110ms apart):**
+    - Baseline: Single-swipe latency `253 ms`; 5-swipe progression `01 / 30 -> 02 / 30` (4/5 dropped); **`60` `URL.createObjectURL` + `60` `URL.revokeObjectURL` calls** on 1 swipe; `1` dropped frame.
+    - Optimized: Single-swipe harness latency `145 ms`; 5-swipe progression `01 / 30 -> 06 / 30` (**5/5 registered = 100%**); **`0` `URL.createObjectURL` + `0` `URL.revokeObjectURL` calls**; **`0` `getAll` reads** (`5` non-blocking settings `put`s); **`0` dropped frames** across `238` animation frames (`7.06 ms` avg frame duration).
+
+- **Phase 4D Regression Check Results:**
+  - `npm run typecheck`: **PASS**
+  - `npm run lint`: **PASS**
+  - `npm test`: **PASS** (4 files, **23/23** unit tests)
+  - `npm run build`: **PASS** (10 App Router routes)
+  - `npm run test:e2e`: **PASS** (**8/8** Playwright tests in `33.9s`)
+  - **Physical-Device Note:** Benchmarks and E2E checks ran on Windows Chromium (`4×` CPU throttle emulated); physical Android/iOS touch latency still requires on-device owner verification.

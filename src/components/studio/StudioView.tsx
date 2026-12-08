@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Calendar, Eye, Layers, Plus } from 'lucide-react';
 import { AppShell } from '@/components/shell/AppShell';
@@ -48,6 +48,16 @@ export function StudioView() {
 
   const canPair = Boolean(selectedTop && selectedBottom);
   const bothLocked = topLocked && bottomLocked;
+
+  const handleClosePreview = useCallback(() => setPreviewOpen(false), []);
+  const handleClosePlanWear = useCallback(() => setPlanWearOpen(false), []);
+  const handleRefreshCombo = useCallback(() => {
+    runBestCombo();
+  }, [runBestCombo]);
+  const handleOpenPlanFromPreview = useCallback(() => {
+    setPreviewOpen(false);
+    setPlanWearOpen(true);
+  }, []);
 
   return (
     <AppShell maxWidth="studio">
@@ -151,52 +161,51 @@ export function StudioView() {
       </div>
 
       {/* Editorial Outfit Preview Dialog */}
-      <OutfitPreviewDialog
-        open={previewOpen}
-        top={selectedTop}
-        bottom={selectedBottom}
-        onClose={() => setPreviewOpen(false)}
-        onRefresh={() => {
-          runBestCombo();
-        }}
-        onOpenPlanWear={() => {
-          setPreviewOpen(false);
-          setPlanWearOpen(true);
-        }}
-        onMarkWorn={() => {
-          if (!selectedTop || !selectedBottom) return;
-          void markDateWorn({
-            dateKey: formatLocalDateKey(new Date()),
-            topId: selectedTop.id,
-            bottomId: selectedBottom.id,
-          })
-            .then((res) => {
-              if (res.status === 'conflict') {
-                setPreviewOpen(false);
-                setPlanWearOpen(true);
-                return;
-              }
-              if (res.status === 'already_recorded') {
-                showStatusBanner('Already marked worn today.');
-              } else {
-                showStatusBanner(demoMode ? 'Marked worn in Demo session.' : 'Marked worn today.');
-              }
-              setPreviewOpen(false);
+      {previewOpen && (
+        <OutfitPreviewDialog
+          open={previewOpen}
+          top={selectedTop}
+          bottom={selectedBottom}
+          onClose={handleClosePreview}
+          onRefresh={handleRefreshCombo}
+          onOpenPlanWear={handleOpenPlanFromPreview}
+          onMarkWorn={() => {
+            if (!selectedTop || !selectedBottom) return;
+            void markDateWorn({
+              dateKey: formatLocalDateKey(new Date()),
+              topId: selectedTop.id,
+              bottomId: selectedBottom.id,
             })
-            .catch((err) => {
-              showStatusBanner(err instanceof Error ? err.message : 'Unable to mark worn.');
-            });
-        }}
-        canRefresh={canPair && !bothLocked}
-      />
+              .then((res) => {
+                if (res.status === 'conflict') {
+                  setPreviewOpen(false);
+                  setPlanWearOpen(true);
+                  return;
+                }
+                if (res.status === 'already_recorded') {
+                  showStatusBanner('Already marked worn today.');
+                } else {
+                  showStatusBanner(demoMode ? 'Marked worn in Demo session.' : 'Marked worn today.');
+                }
+                setPreviewOpen(false);
+              })
+              .catch((err) => {
+                showStatusBanner(err instanceof Error ? err.message : 'Unable to mark worn.');
+              });
+          }}
+          canRefresh={canPair && !bothLocked}
+        />
+      )}
 
       {/* Plan / Wear Sheet */}
-      <PlanWearSheet
-        open={planWearOpen}
-        top={selectedTop}
-        bottom={selectedBottom}
-        onClose={() => setPlanWearOpen(false)}
-      />
+      {planWearOpen && (
+        <PlanWearSheet
+          open={planWearOpen}
+          top={selectedTop}
+          bottom={selectedBottom}
+          onClose={handleClosePlanWear}
+        />
+      )}
     </AppShell>
   );
 }

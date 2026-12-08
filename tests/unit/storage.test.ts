@@ -12,8 +12,10 @@ import {
   saveGarment,
   saveSettings,
   saveWeekPlan,
+  subscribeRepoChanges,
   undoWear,
   updateGarment,
+  type RepoChangeScope,
 } from '@/lib/storage/wardrobeRepo';
 import { exportBackup, importBackup } from '@/lib/storage/backup';
 import { formatLocalDateKey, getMondayOfWeek } from '@/lib/dates';
@@ -273,5 +275,58 @@ describe('wardrobeRepo & backup', () => {
     expect(items[0]!.name).toBe('Olive Shirt');
     // Wear stats recalculated from validated wearEvents (0 here)
     expect(items[0]!.wearCount).toBe(0);
+  });
+
+  it('emits targeted repo change scopes so settings updates avoid garment reloads', async () => {
+    const events: string[][] = [];
+    const unsub = subscribeRepoChanges((scopes: ReadonlySet<RepoChangeScope>) => {
+      events.push(Array.from(scopes).sort());
+    });
+
+    await saveSettings({ topLocked: true });
+    expect(events[0]).toEqual(['settings']);
+
+    const top = await saveGarment({
+      name: 'First Top',
+      category: 'top',
+      imageBlob: makePngBlob('t1'),
+      width: 500,
+      height: 500,
+      cutoutStatus: 'transparent',
+      colorHex: '#223344',
+      colorName: 'Navy',
+      undertone: 'cool',
+      fabric: 'cotton',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'relaxed',
+      notes: '',
+    });
+    // First top auto-populates selectedTopId so both garments & settings are notified
+    expect(events[1]).toEqual(['garments', 'settings']);
+
+    await saveGarment({
+      name: 'Second Top',
+      category: 'top',
+      imageBlob: makePngBlob('t2'),
+      width: 500,
+      height: 500,
+      cutoutStatus: 'transparent',
+      colorHex: '#445566',
+      colorName: 'Slate',
+      undertone: 'cool',
+      fabric: 'cotton',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'relaxed',
+      notes: '',
+    });
+    // Subsequent garment when selection already exists notifies garments only
+    expect(events[2]).toEqual(['garments']);
+
+    await deleteGarment(top.id);
+    expect(events[3]).toEqual(['garments', 'settings', 'weeks']);
+
+    unsub();
   });
 });

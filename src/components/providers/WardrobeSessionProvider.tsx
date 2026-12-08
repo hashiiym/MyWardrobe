@@ -33,6 +33,7 @@ import {
   subscribeRepoChanges,
   undoWear as repoUndoWear,
   type MarkWornResult,
+  type RepoChangeScope,
 } from '@/lib/storage/wardrobeRepo';
 import type {
   AppSettings,
@@ -151,8 +152,16 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
   const [realWearEvents, setRealWearEvents] = useState<WearEvent[]>([]);
   const [realWeeks, setRealWeeks] = useState<Record<string, WeekPlan>>({});
 
-  // Object URL lifecycle cache: garmentId -> { blob, url }
-  const objectUrlCacheRef = useRef<Map<string, { blob: Blob; url: string }>>(new Map());
+  // Object URL lifecycle cache: garmentId -> { revision, blob, url }
+  const objectUrlCacheRef = useRef<
+    Map<string, { revision: string; blob: Blob; url: string }>
+  >(new Map());
+  const displayGarmentCacheRef = useRef<Map<string, DisplayGarment>>(new Map());
+  const realSettingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const localSettingsVersionRef = useRef(0);
+  const pendingSettingsPatchRef = useRef<Partial<Omit<AppSettings, 'id'>>>({});
+  const settingsFlushTimerRef = useRef<number | null>(null);
+  const suppressNextSettingsReloadRef = useRef(0);
 
   // Isolated Demo state (never persisted into IndexedDB)
   const [demoStudio, setDemoStudio] = useState<DemoStudioState>(INITIAL_DEMO_STUDIO);
@@ -174,6 +183,7 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
 
   const toDisplayGarments = useCallback((raw: Garment[]): DisplayGarment[] => {
     const cache = objectUrlCacheRef.current;
+    const prevDisplay = displayGarmentCacheRef.current;
     const nextIds = new Set(raw.map((g) => g.id));
 
     // Revoke URLs for removed garments after a brief tick so active route transitions finish cleanly
@@ -181,73 +191,179 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       if (!nextIds.has(id)) {
         const staleUrl = entry.url;
         cache.delete(id);
+        prevDisplay.delete(id);
         window.setTimeout(() => URL.revokeObjectURL(staleUrl), 1000);
       }
     }
 
     return raw.map((g) => {
+      const revision = `${g.createdAt}:${g.imageBlob.size}:${g.imageBlob.type}:${g.width}x${g.height}`;
       const cached = cache.get(g.id);
       let url: string;
-      if (cached && cached.blob === g.imageBlob) {
+      if (cached && (cached.blob === g.imageBlob || cached.revision === revision)) {
         url = cached.url;
+        cached.blob = g.imageBlob;
       } else {
         if (cached) {
           const oldUrl = cached.url;
           window.setTimeout(() => URL.revokeObjectURL(oldUrl), 1000);
         }
         url = URL.createObjectURL(g.imageBlob);
-        cache.set(g.id, { blob: g.imageBlob, url });
+        cache.set(g.id, { revision, blob: g.imageBlob, url });
+      }
+      const prev = prevDisplay.get(g.id);
+      if (
+        prev &&
+        prev.imageUrl === url &&
+        prev.updatedAt === g.updatedAt &&
+        prev.wearCount === g.wearCount &&
+        prev.lastWornAt === g.lastWornAt &&
+        prev.category === g.category &&
+        prev.name === g.name
+      ) {
+        return prev;
       }
       const { imageBlob: _omit, ...rest } = g;
       void _omit;
-      return {
+      const next: DisplayGarment = {
         ...rest,
         imageUrl: url,
         isDemo: false,
       };
+      prevDisplay.set(g.id, next);
+      return next;
     });
   }, []);
 
-  const loadFromRepo = useCallback(async () => {
-    if (typeof window === 'undefined') return;
-    try {
-      const currentMonday = getMondayOfWeek(new Date());
-      const [rawGarments, settings, events, currentWeek] = await Promise.all([
-        getAllGarments(),
-        getSettings(),
-        getWearEvents(),
-        getWeekPlan(currentMonday),
-      ]);
+  const loadFromRepo = useCallback(
+    async (scopes?: ReadonlySet<RepoChangeScope>) => {
+      if (typeof window === 'undefined') return;
+      const loadAll = !scopes || scopes.has('all');
+      const loadGarments = loadAll || scopes.has('garments');
+      const loadSettings = loadAll || scopes.has('settings');
+      const loadEvents = loadAll || scopes.has('wearEvents');
+      const loadWeek = loadAll || scopes.has('weeks');
 
-      setRealGarments(toDisplayGarments(rawGarments));
-      setRealSettings(settings);
-      setRealWearEvents(events);
-      setRealWeeks((prev) => ({ ...prev, [currentMonday]: currentWeek }));
-      setStorageError(null);
-    } catch (err) {
-      setStorageError(err instanceof Error ? err.message : 'Unable to access local storage.');
-    } finally {
-      setRepoReady(true);
+      // Ignore self-triggered settings echo from coalesced background persistence
+      if (!loadAll && loadSettings && scopes.size === 1 && suppressNextSettingsReloadRef.current > 0) {
+        suppressNextSettingsReloadRef.current -= 1;
+        return;
+      }
+
+      const settingsVersionAtStart = localSettingsVersionRef.current;
+
+      try {
+        const currentMonday = getMondayOfWeek(new Date());
+        const [rawGarments, settings, events, currentWeek] = await Promise.all([
+          loadGarments ? getAllGarments() : Promise.resolve(null),
+          loadSettings ? getSettings() : Promise.resolve(null),
+          loadEvents ? getWearEvents() : Promise.resolve(null),
+          loadWeek ? getWeekPlan(currentMonday) : Promise.resolve(null),
+        ]);
+
+        if (rawGarments) {
+          setRealGarments(toDisplayGarments(rawGarments));
+        }
+        if (settings && localSettingsVersionRef.current === settingsVersionAtStart) {
+          const merged = { ...settings, ...pendingSettingsPatchRef.current };
+          realSettingsRef.current = merged;
+          setRealSettings(merged);
+        }
+        if (events) {
+          setRealWearEvents(events);
+        }
+        if (currentWeek) {
+          setRealWeeks((prev) => ({ ...prev, [currentMonday]: currentWeek }));
+        }
+        setStorageError(null);
+      } catch (err) {
+        setStorageError(err instanceof Error ? err.message : 'Unable to access local storage.');
+      } finally {
+        setRepoReady(true);
+      }
+    },
+    [toDisplayGarments]
+  );
+
+  const flushPendingSettings = useCallback(async () => {
+    if (settingsFlushTimerRef.current !== null) {
+      window.clearTimeout(settingsFlushTimerRef.current);
+      settingsFlushTimerRef.current = null;
     }
-  }, [toDisplayGarments]);
+    const patch = pendingSettingsPatchRef.current;
+    const keys = Object.keys(patch);
+    if (keys.length === 0) return;
+
+    pendingSettingsPatchRef.current = {};
+    suppressNextSettingsReloadRef.current += 1;
+    try {
+      await repoSaveSettings(patch);
+    } catch {
+      suppressNextSettingsReloadRef.current = Math.max(
+        0,
+        suppressNextSettingsReloadRef.current - 1
+      );
+      showStatusBanner('Could not persist selection locally.');
+    }
+  }, [showStatusBanner]);
+
+  const enqueueSettingsPatch = useCallback(
+    (patch: Partial<Omit<AppSettings, 'id'>>) => {
+      localSettingsVersionRef.current += 1;
+      pendingSettingsPatchRef.current = {
+        ...pendingSettingsPatchRef.current,
+        ...patch,
+      };
+      setRealSettings((prev) => {
+        const next = { ...prev, ...patch };
+        realSettingsRef.current = next;
+        return next;
+      });
+      if (settingsFlushTimerRef.current !== null) {
+        window.clearTimeout(settingsFlushTimerRef.current);
+      }
+      settingsFlushTimerRef.current = window.setTimeout(() => {
+        void flushPendingSettings();
+      }, 120);
+    },
+    [flushPendingSettings]
+  );
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void loadFromRepo();
     }, 0);
-    const unsub = subscribeRepoChanges(() => {
-      void loadFromRepo();
+    const unsub = subscribeRepoChanges((scopes) => {
+      void loadFromRepo(scopes);
     });
+    const onHiddenFlush = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingSettings();
+      }
+    };
+    const onPageHideFlush = () => {
+      void flushPendingSettings();
+    };
+    document.addEventListener('visibilitychange', onHiddenFlush);
+    window.addEventListener('pagehide', onPageHideFlush);
+
     const cache = objectUrlCacheRef.current;
+    const displayCache = displayGarmentCacheRef.current;
     return () => {
       window.clearTimeout(timer);
+      if (settingsFlushTimerRef.current !== null) {
+        window.clearTimeout(settingsFlushTimerRef.current);
+      }
+      document.removeEventListener('visibilitychange', onHiddenFlush);
+      window.removeEventListener('pagehide', onPageHideFlush);
       unsub();
       for (const entry of cache.values()) {
         URL.revokeObjectURL(entry.url);
       }
       cache.clear();
+      displayCache.clear();
     };
-  }, [loadFromRepo]);
+  }, [flushPendingSettings, loadFromRepo]);
 
   const completeOnboarding = useCallback(async () => {
     try {
@@ -307,16 +423,17 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
   }, []);
 
   const garments = useMemo<DisplayGarment[]>(
-    () => (demoMode ? [...DEMO_GARMENTS] : realGarments),
+    () => (demoMode ? (DEMO_GARMENTS as DisplayGarment[]) : realGarments),
     [demoMode, realGarments]
   );
   const tops = useMemo<DisplayGarment[]>(
-    () => garments.filter((g) => g.category === 'top'),
-    [garments]
+    () => (demoMode ? (DEMO_TOPS as DisplayGarment[]) : realGarments.filter((g) => g.category === 'top')),
+    [demoMode, realGarments]
   );
   const bottoms = useMemo<DisplayGarment[]>(
-    () => garments.filter((g) => g.category === 'bottom'),
-    [garments]
+    () =>
+      demoMode ? (DEMO_BOTTOMS as DisplayGarment[]) : realGarments.filter((g) => g.category === 'bottom'),
+    [demoMode, realGarments]
   );
 
   // Reconcile selected IDs & locks automatically if inventory changed
@@ -354,12 +471,9 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         setDemoStudio((prev) => ({ ...prev, selectedTopId: id }));
         return;
       }
-      setRealSettings((prev) => ({ ...prev, selectedTopId: id }));
-      void repoSaveSettings({ selectedTopId: id }).catch(() => {
-        showStatusBanner('Could not persist selection locally.');
-      });
+      enqueueSettingsPatch({ selectedTopId: id });
     },
-    [demoMode, showStatusBanner]
+    [demoMode, enqueueSettingsPatch]
   );
 
   const setSelectedBottomId = useCallback(
@@ -368,12 +482,9 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         setDemoStudio((prev) => ({ ...prev, selectedBottomId: id }));
         return;
       }
-      setRealSettings((prev) => ({ ...prev, selectedBottomId: id }));
-      void repoSaveSettings({ selectedBottomId: id }).catch(() => {
-        showStatusBanner('Could not persist selection locally.');
-      });
+      enqueueSettingsPatch({ selectedBottomId: id });
     },
-    [demoMode, showStatusBanner]
+    [demoMode, enqueueSettingsPatch]
   );
 
   const toggleTopLock = useCallback(() => {
@@ -381,24 +492,18 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       setDemoStudio((prev) => ({ ...prev, topLocked: !prev.topLocked }));
       return;
     }
-    const nextLocked = !topLocked;
-    setRealSettings((prev) => ({ ...prev, topLocked: nextLocked }));
-    void repoSaveSettings({ topLocked: nextLocked }).catch(() => {
-      showStatusBanner('Could not persist lock state locally.');
-    });
-  }, [demoMode, showStatusBanner, topLocked]);
+    const nextLocked = !realSettingsRef.current.topLocked;
+    enqueueSettingsPatch({ topLocked: nextLocked });
+  }, [demoMode, enqueueSettingsPatch]);
 
   const toggleBottomLock = useCallback(() => {
     if (demoMode) {
       setDemoStudio((prev) => ({ ...prev, bottomLocked: !prev.bottomLocked }));
       return;
     }
-    const nextLocked = !bottomLocked;
-    setRealSettings((prev) => ({ ...prev, bottomLocked: nextLocked }));
-    void repoSaveSettings({ bottomLocked: nextLocked }).catch(() => {
-      showStatusBanner('Could not persist lock state locally.');
-    });
-  }, [bottomLocked, demoMode, showStatusBanner]);
+    const nextLocked = !realSettingsRef.current.bottomLocked;
+    enqueueSettingsPatch({ bottomLocked: nextLocked });
+  }, [demoMode, enqueueSettingsPatch]);
 
   const runBestCombo = useCallback((): {
     changed: boolean;
@@ -443,10 +548,7 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         selectedTopId: topLocked ? selectedTopId : next.topId,
         selectedBottomId: bottomLocked ? selectedBottomId : next.bottomId,
       };
-      setRealSettings((prev) => ({ ...prev, ...patch }));
-      void repoSaveSettings(patch).catch(() => {
-        showStatusBanner('Could not persist Best Combo selection locally.');
-      });
+      enqueueSettingsPatch(patch);
     }
 
     return { changed: true };
@@ -454,6 +556,7 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     bottomLocked,
     bottoms,
     demoMode,
+    enqueueSettingsPatch,
     realWearEvents,
     selectedBottomId,
     selectedTopId,

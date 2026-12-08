@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   animate,
@@ -8,9 +8,11 @@ import {
   useMotionValue,
   useReducedMotion,
   useTransform,
+  type AnimationPlaybackControls,
   type PanInfo,
 } from 'motion/react';
 import { Check, ChevronDown, Lock, Plus, Unlock, X } from 'lucide-react';
+import { preloadDeckWindow } from '@/lib/image/preloadCache';
 import type { DisplayGarment, GarmentCategory } from '@/types/wardrobe';
 
 interface SwipeDeckProps {
@@ -24,12 +26,12 @@ interface SwipeDeckProps {
 
 const SPRING_CONFIG = {
   type: 'spring' as const,
-  stiffness: 340,
-  damping: 30,
-  mass: 0.9,
+  stiffness: 420,
+  damping: 32,
+  mass: 0.78,
 };
 
-export function SwipeDeck({
+function SwipeDeckInner({
   category,
   items,
   selectedId,
@@ -40,9 +42,21 @@ export function SwipeDeck({
   const prefersReducedMotion = useReducedMotion();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [announcement, setAnnouncement] = useState('');
+  const [outgoingItem, setOutgoingItem] = useState<DisplayGarment | null>(null);
+
   const dragX = useMotionValue(0);
   const dragRotate = useTransform(dragX, [-180, 0, 180], [-4.5, 0, 4.5]);
-  const isAnimatingRef = useRef(false);
+  const exitX = useMotionValue(0);
+  const exitOpacity = useMotionValue(0);
+  const exitRotate = useTransform(exitX, [-180, 0, 180], [-4.5, 0, 4.5]);
+
+  const dragAnimRef = useRef<AnimationPlaybackControls | null>(null);
+  const exitAnimRef = useRef<AnimationPlaybackControls | null>(null);
+  const exitFadeRef = useRef<AnimationPlaybackControls | null>(null);
+  const transitionTokenRef = useRef(0);
+  const internalHandledIdRef = useRef<string | null>(null);
+  const prevCommittedItemRef = useRef<DisplayGarment | null>(null);
+  const prevCommittedIndexRef = useRef<number>(0);
 
   const label = category === 'top' ? 'TOP' : 'BOTTOM';
   const categoryTitle = category === 'top' ? 'Tops' : 'Bottoms';
@@ -53,9 +67,99 @@ export function SwipeDeck({
   );
   const currentItem = items[currentIndex] ?? null;
 
+  const itemUrls = useMemo(() => items.map((item) => item.imageUrl), [items]);
+
+  // Pre-decode current + adjacent garments (or full Demo set <= 12) before user swipes
   useEffect(() => {
-    dragX.set(0);
-  }, [selectedId, dragX]);
+    preloadDeckWindow(itemUrls, currentIndex);
+  }, [itemUrls, currentIndex]);
+
+  const stopAnimations = useCallback(() => {
+    dragAnimRef.current?.stop();
+    dragAnimRef.current = null;
+    exitAnimRef.current?.stop();
+    exitAnimRef.current = null;
+    exitFadeRef.current?.stop();
+    exitFadeRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAnimations();
+    };
+  }, [stopAnimations]);
+
+  const triggerCardTransition = useCallback(
+    (
+      fromItem: DisplayGarment | null,
+      direction: 1 | -1,
+      fromOffsetX: number,
+      velocityX: number
+    ) => {
+      const token = ++transitionTokenRef.current;
+      stopAnimations();
+
+      if (prefersReducedMotion) {
+        dragX.set(0);
+        exitOpacity.set(0);
+        setOutgoingItem(null);
+        return;
+      }
+
+      if (fromItem) {
+        setOutgoingItem(fromItem);
+        exitX.set(fromOffsetX);
+        exitOpacity.set(0.95);
+        const exitTarget = direction > 0 ? -115 : 115;
+        exitAnimRef.current = animate(exitX, exitTarget, {
+          duration: 0.13,
+          ease: 'easeOut',
+        });
+        exitFadeRef.current = animate(exitOpacity, 0, {
+          duration: 0.13,
+          ease: 'easeOut',
+          onComplete: () => {
+            if (transitionTokenRef.current === token) {
+              setOutgoingItem(null);
+            }
+          },
+        });
+      } else {
+        setOutgoingItem(null);
+      }
+
+      const entryOffset = direction > 0 ? 54 : -54;
+      dragX.set(entryOffset);
+      dragAnimRef.current = animate(dragX, 0, {
+        ...SPRING_CONFIG,
+        velocity: Math.max(-900, Math.min(900, velocityX * 0.25)),
+      });
+    },
+    [dragX, exitOpacity, exitX, prefersReducedMotion, stopAnimations]
+  );
+
+  // Coordinate external selection changes (Best Combo / Garment Picker) without blocking active swipes
+  useEffect(() => {
+    const prevItem = prevCommittedItemRef.current;
+    const prevIdx = prevCommittedIndexRef.current;
+    prevCommittedItemRef.current = currentItem;
+    prevCommittedIndexRef.current = currentIndex;
+
+    if (!currentItem || !prevItem || prevItem.id === currentItem.id) {
+      return;
+    }
+
+    if (internalHandledIdRef.current === currentItem.id) {
+      internalHandledIdRef.current = null;
+      return;
+    }
+
+    const direction: 1 | -1 = currentIndex >= prevIdx ? 1 : -1;
+    const rafId = window.requestAnimationFrame(() => {
+      triggerCardTransition(prevItem, direction, 0, 0);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [currentIndex, currentItem, triggerCardTransition]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -66,24 +170,34 @@ export function SwipeDeck({
     return () => window.removeEventListener('keydown', onKey);
   }, [pickerOpen]);
 
-  const stepItem = useCallback(
-    (delta: number) => {
+  const commitStep = useCallback(
+    (delta: 1 | -1, startOffsetX: number, velocityX: number) => {
       if (locked || items.length < 2) return;
       const nextIndex = (currentIndex + delta + items.length) % items.length;
       const nextItem = items[nextIndex];
       if (!nextItem) return;
+
+      internalHandledIdRef.current = nextItem.id;
+      triggerCardTransition(currentItem, delta, startOffsetX, velocityX);
       onSelect(nextItem.id);
       setAnnouncement(
         `${category === 'top' ? 'Top' : 'Bottom'}: ${nextItem.name}, ${nextIndex + 1} of ${items.length}`
       );
     },
-    [category, currentIndex, items, locked, onSelect]
+    [category, currentIndex, currentItem, items, locked, onSelect, triggerCardTransition]
   );
+
+  const handleDragStart = useCallback(() => {
+    // Make in-flight transitions interruptible if user grabs card mid-spring
+    dragAnimRef.current?.stop();
+    dragAnimRef.current = null;
+  }, []);
 
   const handleDragEnd = useCallback(
     (_event: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
-      if (locked || items.length < 2 || isAnimatingRef.current) {
-        animate(dragX, 0, SPRING_CONFIG);
+      if (locked || items.length < 2) {
+        dragAnimRef.current?.stop();
+        dragAnimRef.current = animate(dragX, 0, SPRING_CONFIG);
         return;
       }
 
@@ -94,49 +208,27 @@ export function SwipeDeck({
       const absY = Math.abs(offsetY);
 
       const horizontalIntent = absX > absY * 1.1;
-      const deliberateDistance = absX >= 60;
-      const deliberateVelocity = Math.abs(velocityX) >= 450 && absX >= 24;
+      const deliberateDistance = absX >= 56;
+      const deliberateVelocity = Math.abs(velocityX) >= 420 && absX >= 22;
 
       if (horizontalIntent && (deliberateDistance || deliberateVelocity)) {
-        const direction = offsetX < 0 ? 1 : -1;
-        isAnimatingRef.current = true;
-
-        if (prefersReducedMotion) {
-          dragX.set(0);
-          stepItem(direction);
-          isAnimatingRef.current = false;
-          return;
-        }
-
-        const exitTarget = direction > 0 ? -90 : 90;
-        animate(dragX, exitTarget, {
-          duration: 0.12,
-          ease: 'easeOut',
-          onComplete: () => {
-            stepItem(direction);
-            dragX.set(direction > 0 ? 70 : -70);
-            animate(dragX, 0, {
-              ...SPRING_CONFIG,
-              onComplete: () => {
-                isAnimatingRef.current = false;
-              },
-            });
-          },
-        });
+        const direction: 1 | -1 = offsetX < 0 ? 1 : -1;
+        commitStep(direction, dragX.get(), velocityX);
       } else {
-        animate(dragX, 0, SPRING_CONFIG);
+        dragAnimRef.current?.stop();
+        dragAnimRef.current = animate(dragX, 0, SPRING_CONFIG);
       }
     },
-    [dragX, items.length, locked, prefersReducedMotion, stepItem]
+    [commitStep, dragX, items.length, locked]
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowRight') {
       e.preventDefault();
-      stepItem(1);
+      commitStep(1, 0, 0);
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      stepItem(-1);
+      commitStep(-1, 0, 0);
     }
   };
 
@@ -209,11 +301,13 @@ export function SwipeDeck({
             x: dragX,
             rotate: prefersReducedMotion ? 0 : dragRotate,
             touchAction: 'pan-y',
+            willChange: 'transform',
           }}
           drag={canDrag ? 'x' : false}
           dragConstraints={{ left: 0, right: 0 }}
           dragElastic={0.42}
           dragMomentum={false}
+          onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
           className={`relative z-10 mx-2.5 rounded-[22px] border transition-colors select-none overflow-hidden px-4 sm:px-5 pt-3.5 pb-3.5 flex flex-col justify-between min-h-[212px] sm:min-h-[236px] ${
             locked
@@ -267,6 +361,7 @@ export function SwipeDeck({
                 alt=""
                 aria-hidden="true"
                 draggable={false}
+                decoding="async"
                 className="hidden sm:block pointer-events-none absolute left-4 h-28 w-28 object-contain opacity-[0.14] scale-90 -translate-x-4"
               />
             )}
@@ -276,19 +371,37 @@ export function SwipeDeck({
                 alt=""
                 aria-hidden="true"
                 draggable={false}
+                decoding="async"
                 className="hidden sm:block pointer-events-none absolute right-4 h-28 w-28 object-contain opacity-[0.14] scale-90 translate-x-4"
               />
             )}
 
-            {currentItem && (
+            {/* Outgoing garment ghost layer during coordinated exit */}
+            {outgoingItem && !prefersReducedMotion && (
               <motion.img
-                key={currentItem.id}
+                src={outgoingItem.imageUrl}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                decoding="async"
+                style={{
+                  x: exitX,
+                  rotate: exitRotate,
+                  opacity: exitOpacity,
+                  willChange: 'transform, opacity',
+                }}
+                className="pointer-events-none absolute z-10 h-[138px] sm:h-[158px] w-auto max-w-[230px] object-contain"
+              />
+            )}
+
+            {/* Stable non-remounting active garment image (pre-decoded via preloadDeckWindow) */}
+            {currentItem && (
+              <img
                 src={currentItem.imageUrl}
                 alt={currentItem.name}
                 draggable={false}
-                initial={prefersReducedMotion ? { opacity: 0.9 } : { opacity: 0.65, scale: 0.96 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ duration: prefersReducedMotion ? 0.05 : 0.2 }}
+                decoding="async"
+                style={{ transform: 'translateZ(0)' }}
                 className="relative z-10 h-[138px] sm:h-[158px] w-auto max-w-[230px] object-contain pointer-events-none drop-shadow-[0_12px_20px_rgba(0,0,0,0.55)]"
               />
             )}
@@ -379,3 +492,5 @@ export function SwipeDeck({
     </>
   );
 }
+
+export const SwipeDeck = React.memo(SwipeDeckInner);
