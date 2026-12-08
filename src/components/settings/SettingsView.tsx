@@ -1,0 +1,522 @@
+'use client';
+
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import Link from 'next/link';
+import {
+  ChevronRight,
+  Download,
+  HardDrive,
+  Info,
+  Layers,
+  RotateCcw,
+  Shield,
+  Smartphone,
+  Trash2,
+  Upload,
+  Wifi,
+  WifiOff,
+} from 'lucide-react';
+import { AppShell } from '@/components/shell/AppShell';
+import { BrandMark } from '@/components/brand/BrandMark';
+import { useWardrobeSession } from '@/components/providers/WardrobeSessionProvider';
+import { exportBackup, importBackup } from '@/lib/storage/backup';
+import { formatLocalDateKey } from '@/lib/dates';
+
+function subscribeOnline(callback: () => void) {
+  window.addEventListener('online', callback);
+  window.addEventListener('offline', callback);
+  return () => {
+    window.removeEventListener('online', callback);
+    window.removeEventListener('offline', callback);
+  };
+}
+
+function subscribeInstallState(callback: () => void) {
+  window.addEventListener('my-wardrobe:install-available', callback);
+  return () => {
+    window.removeEventListener('my-wardrobe:install-available', callback);
+  };
+}
+
+type ConfirmAction = null | 'clear_wear' | 'reset_all' | { type: 'import'; json: string };
+
+export function SettingsView() {
+  const {
+    demoMode,
+    enterDemoMode,
+    exitDemoMode,
+    clearWearHistory,
+    resetAllLocalData,
+    showStatusBanner,
+  } = useWardrobeSession();
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [storageEstimate, setStorageEstimate] = useState<string>('Checking...');
+  const [persistedStorage, setPersistedStorage] = useState<'granted' | 'default' | 'unsupported'>(
+    'default'
+  );
+  const [installModalOpen, setInstallModalOpen] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [busy, setBusy] = useState(false);
+
+  const isOnline = useSyncExternalStore(
+    subscribeOnline,
+    () => (typeof navigator !== 'undefined' ? navigator.onLine : true),
+    () => true
+  );
+
+  const hasInstallPrompt = useSyncExternalStore(
+    subscribeInstallState,
+    () => Boolean(typeof window !== 'undefined' && window.__myWardrobeInstallPrompt),
+    () => false
+  );
+
+  const isStandalone = useSyncExternalStore(
+    subscribeInstallState,
+    () =>
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(display-mode: standalone)').matches ||
+        (navigator as unknown as { standalone?: boolean }).standalone === true),
+    () => false
+  );
+
+  const refreshStorageEstimate = () => {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      navigator.storage
+        .estimate()
+        .then((est) => {
+          const usedMb = ((est.usage ?? 0) / (1024 * 1024)).toFixed(1);
+          setStorageEstimate(`${usedMb} MB used`);
+        })
+        .catch(() => setStorageEstimate('Unavailable'));
+    }
+  };
+
+  useEffect(() => {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      navigator.storage
+        .estimate()
+        .then((est) => {
+          const usedMb = ((est.usage ?? 0) / (1024 * 1024)).toFixed(1);
+          setStorageEstimate(`${usedMb} MB used`);
+        })
+        .catch(() => setStorageEstimate('Unavailable'));
+    }
+    if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
+      navigator.storage
+        .persisted()
+        .then((granted) => setPersistedStorage(granted ? 'granted' : 'default'))
+        .catch(() => setPersistedStorage('unsupported'));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!installModalOpen && !confirmAction) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) {
+        setInstallModalOpen(false);
+        setConfirmAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busy, confirmAction, installModalOpen]);
+
+  const handleRequestPersistence = async () => {
+    if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+      showStatusBanner('Persistent storage request is not supported in this browser.');
+      return;
+    }
+    const granted = await navigator.storage.persist().catch(() => false);
+    setPersistedStorage(granted ? 'granted' : 'default');
+    showStatusBanner(
+      granted
+        ? 'Persistent local storage enabled.'
+        : 'Browser kept standard storage mode. Export backups periodically.'
+    );
+  };
+
+  const handleNativeInstall = async () => {
+    const promptEvt = typeof window !== 'undefined' ? window.__myWardrobeInstallPrompt : null;
+    if (!promptEvt) return;
+    await promptEvt.prompt();
+    const choice = await promptEvt.userChoice.catch(() => ({ outcome: 'dismissed' as const }));
+    window.__myWardrobeInstallPrompt = null;
+    window.dispatchEvent(new Event('my-wardrobe:install-available'));
+    setInstallModalOpen(false);
+    if (choice.outcome === 'accepted') {
+      showStatusBanner('My Wardrobe installed.');
+    }
+  };
+
+  const handleExport = async () => {
+    setBusy(true);
+    try {
+      const payload = await exportBackup();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `my-wardrobe-backup-${formatLocalDateKey(new Date())}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showStatusBanner(`Exported ${payload.garments.length} garments.`);
+    } catch (err) {
+      showStatusBanner(err instanceof Error ? err.message : 'Export failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text().catch(() => '');
+    if (!text) {
+      showStatusBanner('Could not read backup file.');
+      return;
+    }
+    setConfirmAction({ type: 'import', json: text });
+  };
+
+  const executeConfirmedAction = async () => {
+    if (!confirmAction) return;
+    setBusy(true);
+    try {
+      if (confirmAction === 'clear_wear') {
+        await clearWearHistory();
+        showStatusBanner('Wear history cleared.');
+      } else if (confirmAction === 'reset_all') {
+        await resetAllLocalData();
+        showStatusBanner('All local data reset.');
+      } else if (confirmAction.type === 'import') {
+        const res = await importBackup(confirmAction.json);
+        showStatusBanner(
+          `Restored ${res.garmentsCount} garments and ${res.wearEventsCount} wear logs.`
+        );
+      }
+      refreshStorageEstimate();
+    } catch (err) {
+      showStatusBanner(err instanceof Error ? err.message : 'Operation failed.');
+    } finally {
+      setBusy(false);
+      setConfirmAction(null);
+    }
+  };
+
+  return (
+    <AppShell maxWidth="wide">
+      <div className="max-w-xl mx-auto flex flex-col gap-6">
+        <div className="flex items-center justify-between">
+          <h1 className="font-editorial text-[26px] sm:text-[30px] font-semibold text-[#FAFAFA]">
+            Settings
+          </h1>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/[0.12] bg-[#0E0E10] text-[11px] text-[#A1A1AA]">
+            {isOnline ? (
+              <>
+                <Wifi className="h-3 w-3 text-[#ECFDF5]" strokeWidth={1.5} />
+                Online
+              </>
+            ) : (
+              <>
+                <WifiOff className="h-3 w-3 text-[#A1A1AA]" strokeWidth={1.5} />
+                Offline
+              </>
+            )}
+          </span>
+        </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="application/json,.json"
+          onChange={(e) => void handleImportFile(e)}
+          className="hidden"
+          aria-label="Select backup file"
+        />
+
+        {/* Studio Mode */}
+        <section aria-labelledby="settings-mode-heading" className="space-y-2">
+          <h2 id="settings-mode-heading" className="text-xs font-medium text-[#A1A1AA] px-1">
+            Studio Mode
+          </h2>
+          <div className="rounded-[20px] border border-white/[0.12] bg-[#0E0E10] p-4 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <Layers className="h-5 w-5 text-[#A1A1AA] shrink-0" strokeWidth={1.5} />
+              <div className="min-w-0">
+                <div className="text-sm text-[#FAFAFA]">
+                  {demoMode ? 'Demo Wardrobe Active' : 'Personal Wardrobe'}
+                </div>
+                <div className="text-xs text-[#A1A1AA] mt-0.5">
+                  {demoMode
+                    ? 'Using 9 isolated sample garments. Real IndexedDB stays untouched.'
+                    : 'Local-first workspace stored privately in your browser.'}
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (demoMode) {
+                  exitDemoMode();
+                  showStatusBanner('Exited Demo Mode.');
+                } else {
+                  enterDemoMode();
+                  showStatusBanner('Demo Mode enabled (isolated sample assets).');
+                }
+              }}
+              className="min-h-[38px] px-4 rounded-full border border-white/[0.16] bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#FAFAFA] shrink-0 cursor-pointer"
+            >
+              {demoMode ? 'Exit Demo' : 'Explore Demo'}
+            </button>
+          </div>
+        </section>
+
+        {/* App & Data */}
+        <section aria-labelledby="settings-data-heading" className="space-y-2">
+          <h2 id="settings-data-heading" className="text-xs font-medium text-[#A1A1AA] px-1">
+            App &amp; Data
+          </h2>
+          <div className="rounded-[20px] border border-white/[0.12] bg-[#0E0E10] divide-y divide-white/[0.08]">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleExport()}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <Download className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Export Wardrobe
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <Upload className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Import Backup
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmAction('clear_wear')}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <RotateCcw className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Clear Wear History
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+
+            <div className="px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3">
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <HardDrive className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Storage Usage
+              </span>
+              <span className="text-xs text-[#A1A1AA] font-mono">{storageEstimate}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleRequestPersistence()}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <Shield className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Persistent Storage
+              </span>
+              <span className="text-xs text-[#A1A1AA] font-mono capitalize">
+                {persistedStorage}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmAction('reset_all')}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#A1A1AA]">
+                <Trash2 className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Reset All Local Data
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+          </div>
+        </section>
+
+        {/* PWA */}
+        <section aria-labelledby="settings-pwa-heading" className="space-y-2">
+          <h2 id="settings-pwa-heading" className="text-xs font-medium text-[#A1A1AA] px-1">
+            PWA
+          </h2>
+          <div className="rounded-[20px] border border-white/[0.12] bg-[#0E0E10] divide-y divide-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setInstallModalOpen(true)}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <Smartphone className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Install My Wardrobe
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+          </div>
+        </section>
+
+        {/* About */}
+        <section aria-labelledby="settings-about-heading" className="space-y-2">
+          <h2 id="settings-about-heading" className="text-xs font-medium text-[#A1A1AA] px-1">
+            About
+          </h2>
+          <div className="rounded-[20px] border border-white/[0.12] bg-[#0E0E10] divide-y divide-white/[0.08]">
+            <Link
+              href="/?onboarding=1&step=welcome"
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <Info className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                View Welcome &amp; Setup
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </Link>
+
+            <div className="px-4 py-4 space-y-2">
+              <div className="flex items-center gap-2 text-sm text-[#FAFAFA]">
+                <Shield className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                <span>Local-First Privacy</span>
+              </div>
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                My Wardrobe stores your clothes and outfit plans directly in your browser. Optional
+                garment tagging only sends a small photo when you explicitly confirm. Export backups
+                periodically, as browser storage can be cleared by the OS.
+              </p>
+              <div className="pt-2 flex items-center justify-between">
+                <BrandMark size="sm" showWordmark />
+                <span className="font-utility text-[10px] text-[#52525B]">v1.0.0</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Confirmation Dialog for Destructive / Backup Replace Actions */}
+      {confirmAction && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm action"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => !busy && setConfirmAction(null)}
+        >
+          <div
+            className="w-full sm:max-w-md rounded-t-[24px] sm:rounded-[24px] bg-[#0E0E10] border border-white/[0.14] p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-base font-medium text-[#FAFAFA]">
+              {confirmAction === 'clear_wear'
+                ? 'Clear wear history?'
+                : confirmAction === 'reset_all'
+                  ? 'Reset all local data?'
+                  : 'Replace local data with backup?'}
+            </h2>
+            <p className="text-xs text-[#A1A1AA] leading-relaxed">
+              {confirmAction === 'clear_wear'
+                ? 'This resets garment wear counts and removes all logged wear dates while keeping your clothes.'
+                : confirmAction === 'reset_all'
+                  ? 'This permanently deletes all saved garments, weekly plans, wear history, and settings from this browser.'
+                  : 'Importing this backup replaces your current local garments, weekly plans, and wear history after validating the file.'}
+            </p>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmAction(null)}
+                className="flex-1 min-h-[44px] rounded-full border border-white/[0.14] text-sm text-[#E7E5E4] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void executeConfirmedAction()}
+                className="flex-1 min-h-[44px] rounded-full bg-[#FAFAFA] text-[#050505] text-sm font-medium cursor-pointer"
+              >
+                {busy ? 'Working...' : 'Confirm'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Install Guidance Sheet */}
+      {installModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Install My Wardrobe"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setInstallModalOpen(false)}
+        >
+          <div
+            className="w-full sm:max-w-md rounded-t-[24px] sm:rounded-[24px] bg-[#0E0E10] border border-white/[0.14] p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 className="text-base font-medium text-[#FAFAFA]">Install My Wardrobe</h2>
+            {isStandalone ? (
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                My Wardrobe is already running in standalone app mode on this device.
+              </p>
+            ) : (
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                On iOS Safari, tap <strong className="text-[#FAFAFA]">Share</strong> then{' '}
+                <strong className="text-[#FAFAFA]">Add to Home Screen</strong>. On Android Chrome or
+                desktop Chromium, use <strong className="text-[#FAFAFA]">Install App</strong> from
+                the browser bar or button below. Core navigation and your saved wardrobe work
+                offline after initial setup; online vision tagging requires a connection.
+              </p>
+            )}
+            <div className="flex items-center gap-2.5 pt-1">
+              {hasInstallPrompt && !isStandalone && (
+                <button
+                  type="button"
+                  onClick={() => void handleNativeInstall()}
+                  className="flex-1 min-h-[44px] rounded-full bg-[#FAFAFA] text-[#050505] text-sm font-medium cursor-pointer"
+                >
+                  Install Now
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInstallModalOpen(false)}
+                className={`min-h-[44px] rounded-full text-sm font-medium cursor-pointer ${
+                  hasInstallPrompt && !isStandalone
+                    ? 'flex-1 border border-white/[0.14] text-[#E7E5E4]'
+                    : 'w-full bg-[#FAFAFA] text-[#050505]'
+                }`}
+              >
+                {hasInstallPrompt && !isStandalone ? 'Close' : 'Got it'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </AppShell>
+  );
+}

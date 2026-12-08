@@ -1,0 +1,234 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { getDb, resetDbInstanceForTests } from '@/lib/storage/db';
+import {
+  buildEmptyWeekPlan,
+  deleteGarment,
+  getAllGarments,
+  getSettings,
+  getWearEvents,
+  getWeekPlan,
+  markWorn,
+  resetAll,
+  saveGarment,
+  saveSettings,
+  saveWeekPlan,
+  undoWear,
+  updateGarment,
+} from '@/lib/storage/wardrobeRepo';
+import { exportBackup, importBackup } from '@/lib/storage/backup';
+import { formatLocalDateKey, getMondayOfWeek } from '@/lib/dates';
+
+function makePngBlob(label = 'png'): Blob {
+  return new Blob([`fake-png-${label}`], { type: 'image/png' });
+}
+
+describe('wardrobeRepo & backup', () => {
+  beforeEach(async () => {
+    await resetDbInstanceForTests();
+    await getDb().delete();
+    await resetDbInstanceForTests();
+    await resetAll();
+  });
+
+  it('saves, updates, reconciles reclassification, and preserves wear snapshots on delete', async () => {
+    const top = await saveGarment({
+      name: 'Blush Oxford',
+      category: 'top',
+      imageBlob: makePngBlob('top'),
+      width: 600,
+      height: 600,
+      cutoutStatus: 'transparent',
+      colorHex: '#D8B7B4',
+      colorName: 'Blush',
+      undertone: 'warm',
+      fabric: 'oxford',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'smart-casual',
+      notes: '',
+    });
+
+    const bottom = await saveGarment({
+      name: 'Beige Cargo',
+      category: 'bottom',
+      imageBlob: makePngBlob('bottom'),
+      width: 600,
+      height: 700,
+      cutoutStatus: 'transparent',
+      colorHex: '#D5CBBF',
+      colorName: 'Beige',
+      undertone: 'warm',
+      fabric: 'cargo',
+      fit: 'relaxed',
+      pattern: 'solid',
+      vibe: 'streetwear',
+      notes: '',
+    });
+
+    await saveSettings({
+      selectedTopId: top.id,
+      selectedBottomId: bottom.id,
+      topLocked: true,
+      bottomLocked: true,
+    });
+
+    const todayKey = formatLocalDateKey(new Date());
+    const monday = getMondayOfWeek(new Date());
+    const plan = buildEmptyWeekPlan(monday);
+    plan.days[5] = { ...plan.days[5]!, topId: top.id, bottomId: bottom.id, locked: true };
+    await saveWeekPlan(plan);
+
+    // Record wear today
+    const wearRes = await markWorn({
+      dateKey: todayKey,
+      topId: top.id,
+      bottomId: bottom.id,
+      weekStart: monday,
+    });
+    expect(wearRes.status).toBe('recorded');
+
+    // Idempotent duplicate wear for same outfit today
+    const dupRes = await markWorn({
+      dateKey: todayKey,
+      topId: top.id,
+      bottomId: bottom.id,
+      weekStart: monday,
+    });
+    expect(dupRes.status).toBe('already_recorded');
+
+    // Reclassify top -> bottom clears selectedTopId, topLocked, and non-worn SAT slot
+    await updateGarment(top.id, { category: 'bottom' });
+    const afterReclassSettings = await getSettings();
+    expect(afterReclassSettings.selectedTopId).toBeNull();
+    expect(afterReclassSettings.topLocked).toBe(false);
+
+    // Delete garment preserves historical WearEvent snapshot
+    await deleteGarment(bottom.id);
+    const remaining = await getAllGarments();
+    expect(remaining.map((g) => g.id)).toEqual([top.id]);
+
+    const events = await getWearEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]!.bottomName).toBe('Beige Cargo');
+
+    const updatedPlan = await getWeekPlan(monday);
+    if (!updatedPlan.days[5]!.worn) {
+      expect(updatedPlan.days[5]!.bottomId).toBeNull();
+    }
+  });
+
+  it('handles wear conflict, replacement, and undo recomputing garment wear stats', async () => {
+    const top1 = await saveGarment({
+      name: 'White Shirt',
+      category: 'top',
+      imageBlob: makePngBlob('t1'),
+      width: 500,
+      height: 500,
+      cutoutStatus: 'transparent',
+      colorHex: '#FAFAFA',
+      colorName: 'White',
+      undertone: 'neutral',
+      fabric: 'cotton',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'minimalist',
+      notes: '',
+    });
+    const top2 = await saveGarment({
+      name: 'Black Shirt',
+      category: 'top',
+      imageBlob: makePngBlob('t2'),
+      width: 500,
+      height: 500,
+      cutoutStatus: 'transparent',
+      colorHex: '#1D1D1F',
+      colorName: 'Black',
+      undertone: 'neutral',
+      fabric: 'cotton',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'minimalist',
+      notes: '',
+    });
+    const bottom = await saveGarment({
+      name: 'Blue Jeans',
+      category: 'bottom',
+      imageBlob: makePngBlob('b1'),
+      width: 500,
+      height: 600,
+      cutoutStatus: 'transparent',
+      colorHex: '#50647D',
+      colorName: 'Blue',
+      undertone: 'cool',
+      fabric: 'denim',
+      fit: 'regular',
+      pattern: 'solid',
+      vibe: 'relaxed',
+      notes: '',
+    });
+
+    const todayKey = formatLocalDateKey(new Date());
+    await markWorn({ dateKey: todayKey, topId: top1.id, bottomId: bottom.id });
+
+    // Different outfit same date returns conflict
+    const conflict = await markWorn({ dateKey: todayKey, topId: top2.id, bottomId: bottom.id });
+    expect(conflict.status).toBe('conflict');
+
+    // Replace updates stats accurately
+    const replaced = await markWorn({
+      dateKey: todayKey,
+      topId: top2.id,
+      bottomId: bottom.id,
+      replace: true,
+    });
+    expect(replaced.status).toBe('recorded');
+
+    let garments = await getAllGarments();
+    expect(garments.find((g) => g.id === top1.id)?.wearCount).toBe(0);
+    expect(garments.find((g) => g.id === top2.id)?.wearCount).toBe(1);
+    expect(garments.find((g) => g.id === bottom.id)?.wearCount).toBe(1);
+
+    // Undo resets wear counts back to 0
+    await undoWear(todayKey);
+    garments = await getAllGarments();
+    expect(garments.find((g) => g.id === top2.id)?.wearCount).toBe(0);
+    expect(garments.find((g) => g.id === bottom.id)?.wearCount).toBe(0);
+  });
+
+  it('exports/imports backups round-trip and rejects invalid imports without losing data', async () => {
+    const top = await saveGarment({
+      name: 'Olive Shirt',
+      category: 'top',
+      imageBlob: makePngBlob('olive'),
+      width: 400,
+      height: 400,
+      cutoutStatus: 'transparent',
+      colorHex: '#4E5542',
+      colorName: 'Olive',
+      undertone: 'warm',
+      fabric: 'twill',
+      fit: 'relaxed',
+      pattern: 'solid',
+      vibe: 'relaxed',
+      notes: 'Keep safe',
+    });
+
+    const exported = await exportBackup();
+    expect(exported.garments).toHaveLength(1);
+    expect(exported.garments[0]!.imageBase64.length).toBeGreaterThan(0);
+
+    // Invalid import must fail without wiping existing item
+    await expect(importBackup('{"invalid": true}')).rejects.toThrow();
+    expect(await getAllGarments()).toHaveLength(1);
+
+    // Wipe and restore
+    await resetAll();
+    expect(await getAllGarments()).toHaveLength(0);
+
+    const restored = await importBackup(JSON.stringify(exported));
+    expect(restored.garmentsCount).toBe(1);
+    const items = await getAllGarments();
+    expect(items[0]!.id).toBe(top.id);
+    expect(items[0]!.name).toBe('Olive Shirt');
+  });
+});

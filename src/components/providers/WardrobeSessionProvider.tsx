@@ -1,0 +1,725 @@
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import {
+  DEMO_BOTTOMS,
+  DEMO_GARMENTS,
+  DEMO_TOPS,
+  createDemoWeekPlan,
+} from '@/lib/demo/demoData';
+import { formatLocalDateKey, getCollegeWeekDates, getMondayOfWeek } from '@/lib/dates';
+import { findBestCombo, generateWeek } from '@/lib/harmony/engine';
+import {
+  buildEmptyWeekPlan,
+  clearWearHistory as repoClearWearHistory,
+  DEFAULT_SETTINGS,
+  getAllGarments,
+  getSettings,
+  getWearEvents,
+  getWeekPlan,
+  markWorn as repoMarkWorn,
+  resetAll as repoResetAll,
+  saveSettings as repoSaveSettings,
+  saveWeekPlan as repoSaveWeekPlan,
+  subscribeRepoChanges,
+  undoWear as repoUndoWear,
+  type MarkWornResult,
+} from '@/lib/storage/wardrobeRepo';
+import type {
+  AppSettings,
+  DisplayGarment,
+  Garment,
+  WearEvent,
+  WeekPlan,
+} from '@/types/wardrobe';
+
+const STORAGE_KEY_DEMO = 'my-wardrobe:demo-mode';
+const STORE_EVENT = 'my-wardrobe:session-store-change';
+
+function subscribeClientStore(callback: () => void) {
+  window.addEventListener('storage', callback);
+  window.addEventListener(STORE_EVENT, callback);
+  return () => {
+    window.removeEventListener('storage', callback);
+    window.removeEventListener(STORE_EVENT, callback);
+  };
+}
+
+function readSessionFlag(key: string): boolean {
+  try {
+    return window.sessionStorage.getItem(key) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function emitStoreChange() {
+  window.dispatchEvent(new Event(STORE_EVENT));
+}
+
+interface DemoStudioState {
+  selectedTopId: string | null;
+  selectedBottomId: string | null;
+  topLocked: boolean;
+  bottomLocked: boolean;
+}
+
+interface WardrobeSessionContextValue {
+  hydrated: boolean;
+  repoReady: boolean;
+  storageError: string | null;
+  onboardingComplete: boolean;
+  allowVisionTagging: boolean;
+  setAllowVisionTagging: (allow: boolean) => Promise<void>;
+  completeOnboarding: () => Promise<void>;
+  resetOnboardingView: () => Promise<void>;
+  demoMode: boolean;
+  enterDemoMode: () => void;
+  exitDemoMode: () => void;
+  garments: DisplayGarment[];
+  tops: DisplayGarment[];
+  bottoms: DisplayGarment[];
+  wearEvents: WearEvent[];
+  selectedTopId: string | null;
+  selectedBottomId: string | null;
+  topLocked: boolean;
+  bottomLocked: boolean;
+  setSelectedTopId: (id: string | null) => void;
+  setSelectedBottomId: (id: string | null) => void;
+  toggleTopLock: () => void;
+  toggleBottomLock: () => void;
+  runBestCombo: () => { changed: boolean; reason?: 'both_locked' | 'empty' | 'no_alternative' };
+  getWeekPlanForStart: (weekStart: string) => WeekPlan;
+  ensureWeekLoaded: (weekStart: string) => Promise<void>;
+  toggleDayLock: (weekStart: string, dateKey: string) => Promise<void>;
+  assignDayOutfit: (
+    weekStart: string,
+    dateKey: string,
+    topId: string | null,
+    bottomId: string | null
+  ) => Promise<void>;
+  planWeek: (weekStart: string) => Promise<{ partial: boolean; reason?: string }>;
+  markDateWorn: (params: {
+    dateKey: string;
+    topId: string;
+    bottomId: string;
+    weekStart?: string;
+    replace?: boolean;
+  }) => Promise<MarkWornResult>;
+  undoWearForDate: (dateKeyOrEventId: string) => Promise<boolean>;
+  clearWearHistory: () => Promise<void>;
+  resetAllLocalData: () => Promise<void>;
+  statusBanner: string | null;
+  showStatusBanner: (msg: string) => void;
+}
+
+const WardrobeSessionContext = createContext<WardrobeSessionContextValue | null>(null);
+
+const INITIAL_DEMO_STUDIO: DemoStudioState = {
+  selectedTopId: DEMO_TOPS[0]?.id ?? null,
+  selectedBottomId: DEMO_BOTTOMS[0]?.id ?? null,
+  topLocked: false,
+  bottomLocked: false,
+};
+
+export function WardrobeSessionProvider({ children }: { children: React.ReactNode }) {
+  const hydrated = useSyncExternalStore(
+    subscribeClientStore,
+    () => true,
+    () => false
+  );
+  const demoMode = useSyncExternalStore(
+    subscribeClientStore,
+    () => readSessionFlag(STORAGE_KEY_DEMO),
+    () => false
+  );
+
+  // Real IndexedDB-backed state (strictly separate from Demo state)
+  const [repoReady, setRepoReady] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [realGarments, setRealGarments] = useState<DisplayGarment[]>([]);
+  const [realSettings, setRealSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [realWearEvents, setRealWearEvents] = useState<WearEvent[]>([]);
+  const [realWeeks, setRealWeeks] = useState<Record<string, WeekPlan>>({});
+
+  // Object URL lifecycle cache: garmentId -> { blob, url }
+  const objectUrlCacheRef = useRef<Map<string, { blob: Blob; url: string }>>(new Map());
+
+  // Isolated Demo state (never persisted into IndexedDB)
+  const [demoStudio, setDemoStudio] = useState<DemoStudioState>(INITIAL_DEMO_STUDIO);
+  const [demoWeeks, setDemoWeeks] = useState<Record<string, WeekPlan>>(() => {
+    const initial = createDemoWeekPlan();
+    return { [initial.weekStart]: initial };
+  });
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const showStatusBanner = useCallback((msg: string) => {
+    setStatusBanner(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!statusBanner) return;
+    const id = window.setTimeout(() => setStatusBanner(null), 3400);
+    return () => window.clearTimeout(id);
+  }, [statusBanner]);
+
+  const toDisplayGarments = useCallback((raw: Garment[]): DisplayGarment[] => {
+    const cache = objectUrlCacheRef.current;
+    const nextIds = new Set(raw.map((g) => g.id));
+
+    // Revoke URLs for removed garments after a brief tick so active route transitions finish cleanly
+    for (const [id, entry] of cache.entries()) {
+      if (!nextIds.has(id)) {
+        const staleUrl = entry.url;
+        cache.delete(id);
+        window.setTimeout(() => URL.revokeObjectURL(staleUrl), 1000);
+      }
+    }
+
+    return raw.map((g) => {
+      const cached = cache.get(g.id);
+      let url: string;
+      if (cached && cached.blob === g.imageBlob) {
+        url = cached.url;
+      } else {
+        if (cached) {
+          const oldUrl = cached.url;
+          window.setTimeout(() => URL.revokeObjectURL(oldUrl), 1000);
+        }
+        url = URL.createObjectURL(g.imageBlob);
+        cache.set(g.id, { blob: g.imageBlob, url });
+      }
+      const { imageBlob: _omit, ...rest } = g;
+      void _omit;
+      return {
+        ...rest,
+        imageUrl: url,
+        isDemo: false,
+      };
+    });
+  }, []);
+
+  const loadFromRepo = useCallback(async () => {
+    if (typeof window === 'undefined') return;
+    try {
+      const currentMonday = getMondayOfWeek(new Date());
+      const [rawGarments, settings, events, currentWeek] = await Promise.all([
+        getAllGarments(),
+        getSettings(),
+        getWearEvents(),
+        getWeekPlan(currentMonday),
+      ]);
+
+      setRealGarments(toDisplayGarments(rawGarments));
+      setRealSettings(settings);
+      setRealWearEvents(events);
+      setRealWeeks((prev) => ({ ...prev, [currentMonday]: currentWeek }));
+      setStorageError(null);
+    } catch (err) {
+      setStorageError(err instanceof Error ? err.message : 'Unable to access local storage.');
+    } finally {
+      setRepoReady(true);
+    }
+  }, [toDisplayGarments]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadFromRepo();
+    }, 0);
+    const unsub = subscribeRepoChanges(() => {
+      void loadFromRepo();
+    });
+    const cache = objectUrlCacheRef.current;
+    return () => {
+      window.clearTimeout(timer);
+      unsub();
+      for (const entry of cache.values()) {
+        URL.revokeObjectURL(entry.url);
+      }
+      cache.clear();
+    };
+  }, [loadFromRepo]);
+
+  const completeOnboarding = useCallback(async () => {
+    try {
+      await repoSaveSettings({ onboardingComplete: true });
+    } catch {
+      setRealSettings((prev) => ({ ...prev, onboardingComplete: true }));
+    }
+  }, []);
+
+  const resetOnboardingView = useCallback(async () => {
+    try {
+      await repoSaveSettings({ onboardingComplete: false });
+    } catch {
+      setRealSettings((prev) => ({ ...prev, onboardingComplete: false }));
+    }
+  }, []);
+
+  const setAllowVisionTagging = useCallback(async (allow: boolean) => {
+    await repoSaveSettings({ allowVisionTagging: allow });
+  }, []);
+
+  const enterDemoMode = useCallback(() => {
+    setDemoStudio(INITIAL_DEMO_STUDIO);
+    try {
+      window.sessionStorage.setItem(STORAGE_KEY_DEMO, 'true');
+      emitStoreChange();
+    } catch {
+      // Ignore
+    }
+    void repoSaveSettings({ onboardingComplete: true }).catch(() => {});
+  }, []);
+
+  const exitDemoMode = useCallback(() => {
+    try {
+      window.sessionStorage.removeItem(STORAGE_KEY_DEMO);
+      emitStoreChange();
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const garments = useMemo<DisplayGarment[]>(
+    () => (demoMode ? [...DEMO_GARMENTS] : realGarments),
+    [demoMode, realGarments]
+  );
+  const tops = useMemo<DisplayGarment[]>(
+    () => garments.filter((g) => g.category === 'top'),
+    [garments]
+  );
+  const bottoms = useMemo<DisplayGarment[]>(
+    () => garments.filter((g) => g.category === 'bottom'),
+    [garments]
+  );
+
+  // Reconcile selected IDs & locks automatically if inventory changed
+  const selectedTopId = useMemo(() => {
+    if (demoMode) return demoStudio.selectedTopId;
+    if (tops.length === 0) return null;
+    if (realSettings.selectedTopId && tops.some((t) => t.id === realSettings.selectedTopId)) {
+      return realSettings.selectedTopId;
+    }
+    return tops[0]?.id ?? null;
+  }, [demoMode, demoStudio.selectedTopId, realSettings.selectedTopId, tops]);
+
+  const selectedBottomId = useMemo(() => {
+    if (demoMode) return demoStudio.selectedBottomId;
+    if (bottoms.length === 0) return null;
+    if (
+      realSettings.selectedBottomId &&
+      bottoms.some((b) => b.id === realSettings.selectedBottomId)
+    ) {
+      return realSettings.selectedBottomId;
+    }
+    return bottoms[0]?.id ?? null;
+  }, [bottoms, demoMode, demoStudio.selectedBottomId, realSettings.selectedBottomId]);
+
+  const topLocked = demoMode
+    ? demoStudio.topLocked
+    : Boolean(realSettings.topLocked && selectedTopId);
+  const bottomLocked = demoMode
+    ? demoStudio.bottomLocked
+    : Boolean(realSettings.bottomLocked && selectedBottomId);
+
+  const setSelectedTopId = useCallback(
+    (id: string | null) => {
+      if (demoMode) {
+        setDemoStudio((prev) => ({ ...prev, selectedTopId: id }));
+        return;
+      }
+      setRealSettings((prev) => ({ ...prev, selectedTopId: id }));
+      void repoSaveSettings({ selectedTopId: id }).catch(() => {});
+    },
+    [demoMode]
+  );
+
+  const setSelectedBottomId = useCallback(
+    (id: string | null) => {
+      if (demoMode) {
+        setDemoStudio((prev) => ({ ...prev, selectedBottomId: id }));
+        return;
+      }
+      setRealSettings((prev) => ({ ...prev, selectedBottomId: id }));
+      void repoSaveSettings({ selectedBottomId: id }).catch(() => {});
+    },
+    [demoMode]
+  );
+
+  const toggleTopLock = useCallback(() => {
+    if (demoMode) {
+      setDemoStudio((prev) => ({ ...prev, topLocked: !prev.topLocked }));
+      return;
+    }
+    const nextLocked = !topLocked;
+    setRealSettings((prev) => ({ ...prev, topLocked: nextLocked }));
+    void repoSaveSettings({ topLocked: nextLocked }).catch(() => {});
+  }, [demoMode, topLocked]);
+
+  const toggleBottomLock = useCallback(() => {
+    if (demoMode) {
+      setDemoStudio((prev) => ({ ...prev, bottomLocked: !prev.bottomLocked }));
+      return;
+    }
+    const nextLocked = !bottomLocked;
+    setRealSettings((prev) => ({ ...prev, bottomLocked: nextLocked }));
+    void repoSaveSettings({ bottomLocked: nextLocked }).catch(() => {});
+  }, [bottomLocked, demoMode]);
+
+  const runBestCombo = useCallback((): {
+    changed: boolean;
+    reason?: 'both_locked' | 'empty' | 'no_alternative';
+  } => {
+    if (tops.length === 0 || bottoms.length === 0) {
+      return { changed: false, reason: 'empty' };
+    }
+    if (topLocked && bottomLocked) {
+      showStatusBanner('Both decks are locked — unlock one to switch.');
+      return { changed: false, reason: 'both_locked' };
+    }
+
+    const activeHistory = demoMode ? [] : realWearEvents;
+    const next = findBestCombo(
+      tops,
+      bottoms,
+      { topLocked, bottomLocked },
+      activeHistory,
+      { topId: selectedTopId, bottomId: selectedBottomId }
+    );
+
+    if (!next) {
+      showStatusBanner('No eligible outfit combination available.');
+      return { changed: false, reason: 'no_alternative' };
+    }
+
+    const changed = next.topId !== selectedTopId || next.bottomId !== selectedBottomId;
+    if (!changed) {
+      showStatusBanner('Only one valid combination matches current selection.');
+      return { changed: false, reason: 'no_alternative' };
+    }
+
+    if (demoMode) {
+      setDemoStudio((prev) => ({
+        ...prev,
+        selectedTopId: prev.topLocked ? prev.selectedTopId : next.topId,
+        selectedBottomId: prev.bottomLocked ? prev.selectedBottomId : next.bottomId,
+      }));
+    } else {
+      const patch = {
+        selectedTopId: topLocked ? selectedTopId : next.topId,
+        selectedBottomId: bottomLocked ? selectedBottomId : next.bottomId,
+      };
+      setRealSettings((prev) => ({ ...prev, ...patch }));
+      void repoSaveSettings(patch).catch(() => {});
+    }
+
+    return { changed: true };
+  }, [
+    bottomLocked,
+    bottoms,
+    demoMode,
+    realWearEvents,
+    selectedBottomId,
+    selectedTopId,
+    showStatusBanner,
+    topLocked,
+    tops,
+  ]);
+
+  const ensureWeekLoaded = useCallback(
+    async (weekStart: string) => {
+      if (demoMode) return;
+      const plan = await getWeekPlan(weekStart);
+      setRealWeeks((prev) => ({ ...prev, [weekStart]: plan }));
+    },
+    [demoMode]
+  );
+
+  const getWeekPlanForStart = useCallback(
+    (weekStart: string): WeekPlan => {
+      if (demoMode) {
+        const existing = demoWeeks[weekStart];
+        if (existing) return existing;
+        const dates = getCollegeWeekDates(weekStart);
+        return {
+          weekStart,
+          days: dates.map((d) => ({
+            dateKey: d.dateKey,
+            day: d.day,
+            topId: null,
+            bottomId: null,
+            locked: false,
+            worn: false,
+          })),
+          updatedAt: 0,
+        };
+      }
+      return realWeeks[weekStart] ?? buildEmptyWeekPlan(weekStart);
+    },
+    [demoMode, demoWeeks, realWeeks]
+  );
+
+  const toggleDayLock = useCallback(
+    async (weekStart: string, dateKey: string) => {
+      const base = getWeekPlanForStart(weekStart);
+      const nextPlan: WeekPlan = {
+        ...base,
+        updatedAt: Date.now(),
+        days: base.days.map((day) =>
+          day.dateKey === dateKey ? { ...day, locked: !day.locked } : day
+        ),
+      };
+
+      if (demoMode) {
+        setDemoWeeks((prev) => ({ ...prev, [weekStart]: nextPlan }));
+        return;
+      }
+
+      const saved = await repoSaveWeekPlan(nextPlan);
+      setRealWeeks((prev) => ({ ...prev, [weekStart]: saved }));
+    },
+    [demoMode, getWeekPlanForStart]
+  );
+
+  const assignDayOutfit = useCallback(
+    async (
+      weekStart: string,
+      dateKey: string,
+      topId: string | null,
+      bottomId: string | null
+    ) => {
+      const base = getWeekPlanForStart(weekStart);
+      const nextPlan: WeekPlan = {
+        ...base,
+        updatedAt: Date.now(),
+        days: base.days.map((day) =>
+          day.dateKey === dateKey ? { ...day, topId, bottomId } : day
+        ),
+      };
+
+      if (demoMode) {
+        setDemoWeeks((prev) => ({ ...prev, [weekStart]: nextPlan }));
+        return;
+      }
+
+      const saved = await repoSaveWeekPlan(nextPlan);
+      setRealWeeks((prev) => ({ ...prev, [weekStart]: saved }));
+    },
+    [demoMode, getWeekPlanForStart]
+  );
+
+  const planWeek = useCallback(
+    async (weekStart: string): Promise<{ partial: boolean; reason?: string }> => {
+      if (tops.length === 0 || bottoms.length === 0) {
+        return { partial: true, reason: 'Add at least one top and one bottom first.' };
+      }
+
+      const base = demoMode ? getWeekPlanForStart(weekStart) : await getWeekPlan(weekStart);
+      const planned = generateWeek(
+        base,
+        garments,
+        demoMode ? [] : realWearEvents,
+        new Date()
+      );
+
+      if (demoMode) {
+        setDemoWeeks((prev) => ({ ...prev, [weekStart]: planned }));
+        showStatusBanner('Demo week updated (unlocked future days only).');
+        return { partial: tops.length * bottoms.length < 3 };
+      }
+
+      const saved = await repoSaveWeekPlan(planned);
+      setRealWeeks((prev) => ({ ...prev, [weekStart]: saved }));
+
+      const todayKey = formatLocalDateKey(new Date());
+      const hasEligibleDays = saved.days.some(
+        (d) => !d.locked && !d.worn && d.dateKey >= todayKey
+      );
+      if (!hasEligibleDays) {
+        showStatusBanner('No unlocked upcoming days to update in this week.');
+      } else if (tops.length * bottoms.length < 3) {
+        showStatusBanner('Week planned with repeats due to compact wardrobe.');
+      } else {
+        showStatusBanner('Weekly outfits planned.');
+      }
+
+      return { partial: tops.length * bottoms.length < 3 };
+    },
+    [bottoms.length, demoMode, garments, getWeekPlanForStart, realWearEvents, showStatusBanner, tops.length]
+  );
+
+  const markDateWorn = useCallback(
+    async (params: {
+      dateKey: string;
+      topId: string;
+      bottomId: string;
+      weekStart?: string;
+      replace?: boolean;
+    }): Promise<MarkWornResult> => {
+      if (demoMode) {
+        const weekStart = params.weekStart ?? getMondayOfWeek(new Date());
+        const base = getWeekPlanForStart(weekStart);
+        const nextPlan: WeekPlan = {
+          ...base,
+          updatedAt: Date.now(),
+          days: base.days.map((d) =>
+            d.dateKey === params.dateKey
+              ? { ...d, topId: params.topId, bottomId: params.bottomId, worn: true }
+              : d
+          ),
+        };
+        setDemoWeeks((prev) => ({ ...prev, [weekStart]: nextPlan }));
+        return {
+          status: 'recorded',
+          event: {
+            id: `demo-wear-${params.dateKey}`,
+            dateKey: params.dateKey,
+            wornAt: Date.now(),
+            topId: params.topId,
+            bottomId: params.bottomId,
+            topName: tops.find((t) => t.id === params.topId)?.name ?? 'Demo Top',
+            bottomName: bottoms.find((b) => b.id === params.bottomId)?.name ?? 'Demo Bottom',
+            weekStart,
+          },
+        };
+      }
+
+      const res = await repoMarkWorn(params);
+      if (params.weekStart) {
+        await ensureWeekLoaded(params.weekStart);
+      }
+      return res;
+    },
+    [bottoms, demoMode, ensureWeekLoaded, getWeekPlanForStart, tops]
+  );
+
+  const undoWearForDate = useCallback(
+    async (dateKeyOrEventId: string): Promise<boolean> => {
+      if (demoMode) {
+        setDemoWeeks((prev) => {
+          const next = { ...prev };
+          for (const [k, week] of Object.entries(next)) {
+            next[k] = {
+              ...week,
+              days: week.days.map((d) =>
+                d.dateKey === dateKeyOrEventId ? { ...d, worn: false } : d
+              ),
+            };
+          }
+          return next;
+        });
+        return true;
+      }
+      return await repoUndoWear(dateKeyOrEventId);
+    },
+    [demoMode]
+  );
+
+  const clearWearHistory = useCallback(async () => {
+    await repoClearWearHistory();
+    setRealWeeks({});
+  }, []);
+
+  const resetAllLocalData = useCallback(async () => {
+    await repoResetAll();
+    setRealWeeks({});
+  }, []);
+
+  const value = useMemo<WardrobeSessionContextValue>(
+    () => ({
+      hydrated,
+      repoReady,
+      storageError,
+      onboardingComplete: realSettings.onboardingComplete,
+      allowVisionTagging: realSettings.allowVisionTagging,
+      setAllowVisionTagging,
+      completeOnboarding,
+      resetOnboardingView,
+      demoMode,
+      enterDemoMode,
+      exitDemoMode,
+      garments,
+      tops,
+      bottoms,
+      wearEvents: demoMode ? [] : realWearEvents,
+      selectedTopId,
+      selectedBottomId,
+      topLocked,
+      bottomLocked,
+      setSelectedTopId,
+      setSelectedBottomId,
+      toggleTopLock,
+      toggleBottomLock,
+      runBestCombo,
+      getWeekPlanForStart,
+      ensureWeekLoaded,
+      toggleDayLock,
+      assignDayOutfit,
+      planWeek,
+      markDateWorn,
+      undoWearForDate,
+      clearWearHistory,
+      resetAllLocalData,
+      statusBanner,
+      showStatusBanner,
+    }),
+    [
+      hydrated,
+      repoReady,
+      storageError,
+      realSettings.onboardingComplete,
+      realSettings.allowVisionTagging,
+      setAllowVisionTagging,
+      completeOnboarding,
+      resetOnboardingView,
+      demoMode,
+      enterDemoMode,
+      exitDemoMode,
+      garments,
+      tops,
+      bottoms,
+      realWearEvents,
+      selectedTopId,
+      selectedBottomId,
+      topLocked,
+      bottomLocked,
+      setSelectedTopId,
+      setSelectedBottomId,
+      toggleTopLock,
+      toggleBottomLock,
+      runBestCombo,
+      getWeekPlanForStart,
+      ensureWeekLoaded,
+      toggleDayLock,
+      assignDayOutfit,
+      planWeek,
+      markDateWorn,
+      undoWearForDate,
+      clearWearHistory,
+      resetAllLocalData,
+      statusBanner,
+      showStatusBanner,
+    ]
+  );
+
+  return (
+    <WardrobeSessionContext.Provider value={value}>{children}</WardrobeSessionContext.Provider>
+  );
+}
+
+export function useWardrobeSession(): WardrobeSessionContextValue {
+  const ctx = useContext(WardrobeSessionContext);
+  if (!ctx) {
+    throw new Error('useWardrobeSession must be used inside WardrobeSessionProvider');
+  }
+  return ctx;
+}
