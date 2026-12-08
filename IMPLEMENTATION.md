@@ -1,6 +1,6 @@
 # My Wardrobe — Implementation Checklist
 
-**Status:** Phase 1, Phase 2, and Phase 3 Complete  
+**Status:** Phases 1–4 Complete (Awaiting Owner Review; not deployed/pushed in Phase 4)  
 **Visual Reference:** `public/assets/reference/approved-ui.png`  
 **Brand Name:** My Wardrobe (legacy FitCast name retired everywhere)
 
@@ -56,5 +56,61 @@
 
 ### Known Hardware, Provider & Licensing Boundaries
 - **Physical Camera / Torch Hardware:** Headless Chromium verified `NotAllowedError` permission denial and file-upload fallback; live rear camera hardware and torch constraints were not run on a physical mobile device.
-- **Live Segmentation Weights & Vision APIs:** E2E tests blocked `staticimgly.com` to test deterministic offline/CDN failure recovery (`"Keep Original Photo"`), and no `GEMINI_API_KEY` / `GROQ_API_KEY` was supplied to test live provider calls (missing-key `503 TAGGING_UNAVAILABLE` and schema validation passed).
-- **Segmentation License:** `@imgly/background-removal` v1.7.0 is **AGPL-3.0** (`node_modules/@imgly/background-removal/LICENSE.md`); review source-disclosure requirements before public network hosting.
+- **Live Segmentation Weights & Vision APIs:** E2E tests blocked `staticimgly.com` to test deterministic offline/CDN failure recovery (`"Keep Original Photo"`), and no live provider keys were exercised in CI (missing-key `503 TAGGING_UNAVAILABLE`, fail-closed `503 QUOTA_UNAVAILABLE`, and mocked provider quota tests passed).
+- **Segmentation License:** `@imgly/background-removal` v1.7.0 is **AGPL-3.0** (`node_modules/@imgly/background-removal/LICENSE.md`); permissive `onnxruntime-web` (MIT) + `ISNET` (MIT) alternative documented in `SECURITY_AUDIT.md`.
+
+---
+
+## Phase 4 — Production Hardening
+
+| Module | Scope | Impl | Verified | Notes |
+|---|---|---|---|---|
+| **4.1 API Quota & Security** | Distributed Upstash/KV REST rate limiter (`src/lib/vision/quota.ts`), configurable 20/day global cap + per-client limits, atomic counting including fallback attempts, fail-closed production mode, origin & optional `VISION_OWNER_TOKEN` auth, SHA-256 fingerprint cache + concurrent coalescing, `AbortSignal` cancellation + `maxRetries: 0`, sanitized diagnostics (`src/lib/vision/diagnostics.ts`) | [x] | [x] | Tested via `tests/unit/vision-api.test.ts` (8 tests) & `tests/e2e/phase4.spec.ts`; **live Upstash/Gemini/Groq network calls not run in CI** |
+| **4.2 PWA Reliability** | Build-versioned SW cache (`?v=NEXT_PUBLIC_APP_BUILD_ID`), non-intrusive waiting-SW update flow in Settings, prefix-scoped cache cleanup (`my-wardrobe-*`), dynamic `/wardrobe/[id]` offline fallback, IndexedDB preserved across updates | [x] | [x] | Verified in `tests/e2e/phase3.spec.ts` & `tests/e2e/phase4.spec.ts` (foreign cache & IndexedDB preserved) |
+| **4.3 Storage & Scanner Reliability** | Strict backup image MIME + magic-byte + binary dimension validation, unique IDs/dates/Monday alignment & cross-record validation before DB write, wear stats recalculated from `wearEvents`, camera `getUserMedia` race-condition & `visibilitychange`/`pagehide` cleanup, chroma-weighted dominant color clustering, visible settings persistence errors, low-memory (`deviceMemory <= 2`) pre-scale & canvas release | [x] | [x] | Verified via `tests/unit/storage.test.ts`, `tests/unit/color-extraction.test.ts`, and `tests/e2e/phase4.spec.ts` |
+| **4.4 Licensing & Dependency Security** | `package-lock.json` license inventory, AGPL-3.0 review & MIT `onnxruntime-web` + `ISNET` alternative documented, project license untouched, git history secret scan (`0` findings), `npm audit` reviewed (`@imgly/background-removal` nested `zod@3.x` advisory documented), security headers (`CSP`, `Permissions-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `HSTS`) in `next.config.ts` | [x] | [x] | Documented in `SECURITY_AUDIT.md`; headers verified in `tests/e2e/phase4.spec.ts` |
+| **4.5 Regression Testing & Audit Docs** | Added unit & E2E regression suites; ran full `typecheck`, `lint`, `test`, `build`, `test:e2e`; created `SECURITY_AUDIT.md` | [x] | [x] | All Phase 2, 3, and 4 checks pass with exact approved UI preserved |
+
+### Phase 4 Verification Log
+- `npm run typecheck` (`tsc --noEmit`): **PASS** (0 errors)
+- `npm run lint` (`eslint .`): **PASS** (0 errors, 0 warnings)
+- `npm test` (`vitest run`): **PASS** — 4 test files, 21/21 tests passed:
+  - `tests/unit/color-extraction.test.ts` (2 tests)
+  - `tests/unit/harmony.test.ts` (8 tests)
+  - `tests/unit/storage.test.ts` (3 tests — including spoofed PNG rejection, broken cross-record WeekPlan reference rejection, and wear stat recalculation)
+  - `tests/unit/vision-api.test.ts` (8 tests — including cross-origin 403, owner token 401/200, fail-closed production 503, atomic 20/day + fallback counting 429, concurrent deduplication & fingerprint cache reuse)
+- `npm run build` (`next build`): **PASS** (all 10 App Router routes)
+- `npm run test:e2e` (`playwright test` against `next start -H 127.0.0.1 -p 3099`): **PASS** — 5/5 E2E tests passed in 35.7s (`phase2.spec.ts`, `phase3.spec.ts` x2, `phase4.spec.ts` x2)
+- `npm audit`: `2 high` in nested `node_modules/@imgly/background-removal/node_modules/zod` (`GHSA-mrhx-c7xc-m3w5`); assessed & documented in `SECURITY_AUDIT.md`.
+### Phase 4B — Critical Fixes & Production Verification
+
+| Module | Scope | Impl | Verified | Notes |
+|---|---|---|---|---|
+| **4B.1 Camera Reliability** | Progressive constraint fallback (`1280x1600` → `1280x720` → `facingMode` → `video:true`), `waitForVideoDimensions` (`videoWidth > 0`), distinct `NotAllowedError` / `NotReadableError` / `OverconstrainedError` / `NotFoundError` recovery + **Retry Camera**, separate native camera input (`capture="environment"`) + independent gallery upload, duplicate-init guard | [x] | [x] | Verified in `tests/e2e/phase4.spec.ts` using canvas `captureStream()` + mocked `OverconstrainedError`/`NotReadableError` + `NotAllowedError` |
+| **4B.2 Distributed Atomic Quota** | True atomic Redis Lua `EVAL` (`LUA_RESERVE_DAILY`, `LUA_CLIENT_LIMITS`), strict 20/day cap counting Gemini + Groq fallback, conservative abort accounting (no refunds), distributed `SET NX` in-flight lock + 24h fingerprint cache, no Vercel in-memory bypass | [x] | [x] | Verified in `tests/unit/vision-api.test.ts` (25 concurrent requests against mocked Upstash Lua `EVAL`, fail-closed on `VERCEL=1`, abort non-refund) |
+| **4B.3 Segmentation & Licensing** | Audited `@imgly/background-removal` (AGPL-3.0 + nested `zod@3.x` advisory) and evaluated `BiRefNet` (224MB+/DIS5K), `DIS`/`IS-Net` (DIS5K), `RMBG-1.4` (non-commercial), `MODNet` (portrait-only) | [x] | [x] | Documented licensing/size blocker in `SECURITY_AUDIT.md`; no unapproved license or dependency break |
+| **4B.4 Production Env & Privacy** | Verified Gemini (`gemini-3.8-flash`/`3.6-flash`) & Groq vision docs, updated `.env.example` & `README.md` with Upstash Free Tier + Vercel setup & Redis metadata privacy | [x] | [x] | No paid services enabled; secrets kept server-only |
+| **4B.5 Final Regression & Checklist** | Ran `typecheck`, `lint`, `test` (22/22), `build`, `test:e2e` (6/6); prepared physical-device verification checklist below | [x] | [x] | Ready for owner physical-device test & explicit deploy approval |
+
+### Phase 4B Verification Log
+- `npm run typecheck`: **PASS** (0 errors)
+- `npm run lint`: **PASS** (0 errors, 0 warnings)
+- `npm test` (`vitest run`): **PASS** — 4 files, **22/22 unit tests passed** (`color-extraction.test.ts` 2, `harmony.test.ts` 8, `storage.test.ts` 3, `vision-api.test.ts` 9)
+- `npm run build`: **PASS** (all 10 App Router routes)
+- `npm run test:e2e` (`playwright test` against `next start -H 127.0.0.1 -p 3099`): **PASS** — **6/6 E2E tests passed** in 26.9s (`phase2.spec.ts` 1, `phase3.spec.ts` 2, `phase4.spec.ts` 3)
+
+### Physical-Device Verification Checklist (Owner Manual Verification Required)
+1. **Android Chrome (`https://mywardrobeos.vercel.app`):**
+   - [ ] Tap `Wardrobe → + → Photo` and confirm rear camera live preview renders (not black) and captures a garment photo.
+   - [ ] Test **Switch camera** between rear and front lenses; test **Use Device Camera** (`capture="environment"`) and **Upload from Gallery** independently.
+   - [ ] Verify `@imgly/background-removal` produces transparent PNG cutouts `<= 800px` and falls back to **Keep Original Photo** cleanly if offline on first run.
+2. **Android Installed PWA (Add to Home Screen):**
+   - [ ] Install via Chrome menu, launch in standalone mode, verify camera `getUserMedia` works inside installed PWA, verify offline reload of `/studio` & `/wardrobe` with saved items intact.
+3. **Windows Desktop Browsers (Chrome / Edge / Brave):**
+   - [ ] Verify laptop webcam preview renders cleanly without black frames (testing constraint fallback) and track indicator light turns off immediately after capture or navigating away.
+   - [ ] Verify Studio vertical `TOP` / `BOTTOM` drag, keyboard `ArrowLeft`/`ArrowRight`, and `Best Combo`.
+4. **iOS Safari:**
+   - [ ] Verify camera permission prompt, `playsInline` live preview (no fullscreen hijacking), `Use Device Camera` / `Upload from Gallery`, and `Add to Home Screen` standalone launch.
+5. **Production Quota & Vision Providers (after setting Upstash + Provider Env Vars on Vercel):**
+   - [ ] Confirm `POST /api/scan-garment` returns `503 QUOTA_UNAVAILABLE` before Upstash vars are added, and returns `200` + prefilled fields once Upstash + Gemini/Groq keys are configured.
+   - [ ] Confirm `20` daily requests exhaust with `429 QUOTA_EXHAUSTED` and manual editing continues working seamlessly.

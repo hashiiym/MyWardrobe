@@ -19,6 +19,7 @@ import {
 import { AppShell } from '@/components/shell/AppShell';
 import { BrandMark } from '@/components/brand/BrandMark';
 import { useWardrobeSession } from '@/components/providers/WardrobeSessionProvider';
+import { applyServiceWorkerUpdate } from '@/components/pwa/ServiceWorkerRegister';
 import { exportBackup, importBackup } from '@/lib/storage/backup';
 import { formatLocalDateKey } from '@/lib/dates';
 
@@ -35,6 +36,13 @@ function subscribeInstallState(callback: () => void) {
   window.addEventListener('my-wardrobe:install-available', callback);
   return () => {
     window.removeEventListener('my-wardrobe:install-available', callback);
+  };
+}
+
+function subscribeUpdateState(callback: () => void) {
+  window.addEventListener('my-wardrobe:sw-update-available', callback);
+  return () => {
+    window.removeEventListener('my-wardrobe:sw-update-available', callback);
   };
 }
 
@@ -77,6 +85,12 @@ export function SettingsView() {
       typeof window !== 'undefined' &&
       (window.matchMedia('(display-mode: standalone)').matches ||
         (navigator as unknown as { standalone?: boolean }).standalone === true),
+    () => false
+  );
+
+  const updateAvailable = useSyncExternalStore(
+    subscribeUpdateState,
+    () => Boolean(typeof window !== 'undefined' && window.__myWardrobeWaitingSW),
     () => false
   );
 
@@ -377,6 +391,20 @@ export function SettingsView() {
               </span>
               <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
             </button>
+
+            {updateAvailable && (
+              <button
+                type="button"
+                onClick={applyServiceWorkerUpdate}
+                className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+              >
+                <span className="flex items-center gap-3 text-sm text-[#ECFDF5]">
+                  <RotateCcw className="h-4 w-4 text-[#ECFDF5]" strokeWidth={1.5} />
+                  Update Available — Apply &amp; Reload
+                </span>
+                <ChevronRight className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+              </button>
+            )}
           </div>
         </section>
 

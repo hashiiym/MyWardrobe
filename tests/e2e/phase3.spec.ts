@@ -38,7 +38,7 @@ test.describe('Phase 3 PWA, Data Safety, Accessibility & Visual Regression', () 
     await page.waitForURL('**/studio');
 
     await page.goto('/wardrobe/add');
-    await page.locator('input[type="file"]').setInputFiles(
+    await page.getByLabel('Upload garment photo from gallery').setInputFiles(
       path.resolve('public/assets/garments/blush-oxford.png')
     );
     const keepOriginalBtn = page.getByRole('button', { name: /Keep Original Photo/i });

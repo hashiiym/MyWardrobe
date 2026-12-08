@@ -1,41 +1,93 @@
+import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
-import {
-  detectImageSignature,
-  MAX_VISION_PAYLOAD_BYTES,
-} from '@/lib/vision/schema';
+import { detectImageSignature, MAX_VISION_PAYLOAD_BYTES } from '@/lib/vision/schema';
 import { tagWithGemini, tagWithGroq } from '@/lib/vision/providers';
+import {
+  checkAndIncrementClientLimits,
+  coalesceInFlightTagging,
+  computeImageFingerprint,
+  getCachedTagByFingerprint,
+  hashClientIdentifier,
+  isQuotaEnforcementAvailable,
+  reserveGlobalProviderAttempt,
+  storeTagByFingerprint,
+} from '@/lib/vision/quota';
+import { emitVisionDiagnostic } from '@/lib/vision/diagnostics';
 
 export const runtime = 'nodejs';
 
-// Simple per-IP sliding window rate limiter (20 requests / 5 min)
-const RATE_WINDOW_MS = 5 * 60 * 1000;
-const RATE_MAX_REQUESTS = 20;
-const rateBuckets = new Map<string, number[]>();
-
-function isRateLimited(ipKey: string, now: number): boolean {
-  const timestamps = (rateBuckets.get(ipKey) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
-  if (timestamps.length >= RATE_MAX_REQUESTS) {
-    rateBuckets.set(ipKey, timestamps);
-    return true;
+class QuotaExhaustedError extends Error {
+  constructor() {
+    super('Daily automatic tagging quota reached.');
+    this.name = 'QuotaExhaustedError';
   }
-  timestamps.push(now);
-  rateBuckets.set(ipKey, timestamps);
-  return false;
+}
+
+class ProvidersUnavailableError extends Error {
+  constructor() {
+    super('Automatic tagging failed on configured providers.');
+    this.name = 'ProvidersUnavailableError';
+  }
+}
+
+function isOriginAllowed(request: Request): boolean {
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'same-site' && fetchSite !== 'none') {
+    return false;
+  }
+
+  const origin = request.headers.get('origin');
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host;
+      const reqHost = request.headers.get('x-forwarded-host') || request.headers.get('host');
+      if (reqHost && originHost !== reqHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function verifyOwnerTokenIfConfigured(request: Request): boolean {
+  const expected = process.env.VISION_OWNER_TOKEN?.trim();
+  if (!expected) return true;
+
+  const headerToken = request.headers.get('x-wardrobe-token')?.trim();
+  const authHeader = request.headers.get('authorization')?.trim();
+  const bearer = authHeader?.toLowerCase().startsWith('bearer ')
+    ? authHeader.slice(7).trim()
+    : undefined;
+  const provided = headerToken || bearer;
+  if (!provided) return false;
+
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(provided, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 export async function POST(request: Request) {
-  const ipKey =
-    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-    request.headers.get('x-real-ip') ||
-    'local';
+  const startedAt = Date.now();
 
-  if (isRateLimited(ipKey, Date.now())) {
+  if (!isOriginAllowed(request)) {
+    emitVisionDiagnostic({ event: 'auth_rejected', status: 403, errorCode: 'FORBIDDEN_ORIGIN' });
+    return NextResponse.json(
+      { error: 'FORBIDDEN_ORIGIN', message: 'Cross-origin tagging requests are not permitted.' },
+      { status: 403 }
+    );
+  }
+
+  if (!verifyOwnerTokenIfConfigured(request)) {
+    emitVisionDiagnostic({ event: 'auth_rejected', status: 401, errorCode: 'OWNER_AUTH_REQUIRED' });
     return NextResponse.json(
       {
-        error: 'RATE_LIMITED',
-        message: 'Too many tagging requests. Please wait a few minutes or enter details manually.',
+        error: 'OWNER_AUTH_REQUIRED',
+        message: 'Owner passcode required for automatic tagging. You can enter details manually.',
       },
-      { status: 429 }
+      { status: 401 }
     );
   }
 
@@ -85,8 +137,6 @@ export async function POST(request: Request) {
       ? categoryHintRaw
       : null;
 
-  const base64 = Buffer.from(buffer).toString('base64');
-
   const geminiConfigured = Boolean(
     process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_MODEL?.trim()
   );
@@ -104,29 +154,211 @@ export async function POST(request: Request) {
     );
   }
 
-  if (geminiConfigured) {
-    try {
-      const tags = await tagWithGemini({ base64, mimeType: detectedMime, categoryHint });
-      return NextResponse.json({ tags, provider: 'gemini' }, { status: 200 });
-    } catch {
-      // Fall through to Groq if configured; never log image bytes or keys
-    }
+  // Fail closed in deployed environments if distributed quota enforcement is unavailable
+  if (!isQuotaEnforcementAvailable()) {
+    emitVisionDiagnostic({
+      event: 'quota_blocked',
+      status: 503,
+      errorCode: 'QUOTA_UNAVAILABLE',
+    });
+    return NextResponse.json(
+      {
+        error: 'QUOTA_UNAVAILABLE',
+        message: 'Automatic tagging quota service is unavailable. Please enter details manually.',
+      },
+      { status: 503 }
+    );
   }
 
-  if (groqConfigured) {
-    try {
-      const tags = await tagWithGroq({ base64, mimeType: detectedMime, categoryHint });
-      return NextResponse.json({ tags, provider: 'groq' }, { status: 200 });
-    } catch {
-      // Both providers failed
-    }
+  const fingerprint = computeImageFingerprint(buffer, categoryHint);
+
+  // Reuse cached fingerprint result before counting client/global quota
+  const cached = await getCachedTagByFingerprint(fingerprint);
+  if (cached) {
+    emitVisionDiagnostic({
+      event: 'cache_hit',
+      status: 200,
+      latencyMs: Date.now() - startedAt,
+    });
+    return NextResponse.json({ tags: cached, provider: 'cache', cached: true }, { status: 200 });
   }
 
-  return NextResponse.json(
-    {
-      error: 'TAGGING_UNAVAILABLE',
-      message: 'Could not extract garment details automatically. Please review manually.',
-    },
-    { status: 502 }
-  );
+  const rawIp =
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip') ||
+    'local';
+  const clientHash = hashClientIdentifier(rawIp);
+
+  try {
+    const clientLimit = await checkAndIncrementClientLimits(clientHash);
+    if (!clientLimit.allowed) {
+      emitVisionDiagnostic({ event: 'quota_blocked', status: 429, errorCode: 'RATE_LIMITED' });
+      return NextResponse.json(
+        {
+          error: 'RATE_LIMITED',
+          message: 'Too many tagging requests from this device. Please enter details manually.',
+        },
+        {
+          status: 429,
+          headers: clientLimit.retryAfterSeconds
+            ? { 'Retry-After': String(clientLimit.retryAfterSeconds) }
+            : undefined,
+        }
+      );
+    }
+  } catch {
+    emitVisionDiagnostic({ event: 'quota_blocked', status: 503, errorCode: 'QUOTA_UNAVAILABLE' });
+    return NextResponse.json(
+      {
+        error: 'QUOTA_UNAVAILABLE',
+        message: 'Automatic tagging quota service is unavailable. Please enter details manually.',
+      },
+      { status: 503 }
+    );
+  }
+
+  const base64 = Buffer.from(buffer).toString('base64');
+
+  try {
+    const { result, deduped } = await coalesceInFlightTagging(fingerprint, async () => {
+      if (request.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+
+      if (geminiConfigured) {
+        const reservation = await reserveGlobalProviderAttempt();
+        if (!reservation.allowed) {
+          throw new QuotaExhaustedError();
+        }
+        emitVisionDiagnostic({
+          event: 'provider_attempt',
+          provider: 'gemini',
+          remainingDailyQuota: reservation.remaining,
+        });
+        try {
+          const tags = await tagWithGemini({
+            base64,
+            mimeType: detectedMime,
+            categoryHint,
+            signal: request.signal,
+          });
+          await storeTagByFingerprint(fingerprint, tags);
+          emitVisionDiagnostic({
+            event: 'provider_success',
+            provider: 'gemini',
+            status: 200,
+            remainingDailyQuota: reservation.remaining,
+            latencyMs: Date.now() - startedAt,
+          });
+          return { tags, provider: 'gemini' as const };
+        } catch (err) {
+          if (request.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw err;
+          }
+          emitVisionDiagnostic({
+            event: 'provider_failure',
+            provider: 'gemini',
+            errorCode: err instanceof Error ? err.message.slice(0, 48) : 'GEMINI_ERROR',
+            remainingDailyQuota: reservation.remaining,
+          });
+        }
+      }
+
+      if (groqConfigured) {
+        if (request.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const reservation = await reserveGlobalProviderAttempt();
+        if (!reservation.allowed) {
+          throw new QuotaExhaustedError();
+        }
+        emitVisionDiagnostic({
+          event: 'provider_attempt',
+          provider: 'groq',
+          remainingDailyQuota: reservation.remaining,
+        });
+        try {
+          const tags = await tagWithGroq({
+            base64,
+            mimeType: detectedMime,
+            categoryHint,
+            signal: request.signal,
+          });
+          await storeTagByFingerprint(fingerprint, tags);
+          emitVisionDiagnostic({
+            event: 'provider_success',
+            provider: 'groq',
+            status: 200,
+            remainingDailyQuota: reservation.remaining,
+            latencyMs: Date.now() - startedAt,
+          });
+          return { tags, provider: 'groq' as const };
+        } catch (err) {
+          if (request.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+            throw err;
+          }
+          emitVisionDiagnostic({
+            event: 'provider_failure',
+            provider: 'groq',
+            errorCode: err instanceof Error ? err.message.slice(0, 48) : 'GROQ_ERROR',
+            remainingDailyQuota: reservation.remaining,
+          });
+        }
+      }
+
+      throw new ProvidersUnavailableError();
+    });
+
+    if (deduped) {
+      emitVisionDiagnostic({
+        event: 'deduped_inflight',
+        provider: result.provider,
+        status: 200,
+      });
+    }
+
+    return NextResponse.json(
+      { tags: result.tags, provider: result.provider, deduped },
+      { status: 200 }
+    );
+  } catch (err) {
+    if (request.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      emitVisionDiagnostic({ event: 'request_aborted', status: 499 });
+      return NextResponse.json(
+        { error: 'REQUEST_CANCELLED', message: 'Tagging request was cancelled.' },
+        { status: 499 }
+      );
+    }
+
+    if (err instanceof QuotaExhaustedError) {
+      emitVisionDiagnostic({ event: 'quota_blocked', status: 429, errorCode: 'QUOTA_EXHAUSTED' });
+      return NextResponse.json(
+        {
+          error: 'QUOTA_EXHAUSTED',
+          message:
+            'Daily automatic tagging quota (20/day) reached. Please enter garment details manually.',
+        },
+        { status: 429 }
+      );
+    }
+
+    if (err instanceof ProvidersUnavailableError) {
+      return NextResponse.json(
+        {
+          error: 'TAGGING_UNAVAILABLE',
+          message: 'Could not extract garment details automatically. Please review manually.',
+        },
+        { status: 502 }
+      );
+    }
+
+    emitVisionDiagnostic({ event: 'quota_blocked', status: 503, errorCode: 'QUOTA_UNAVAILABLE' });
+    return NextResponse.json(
+      {
+        error: 'QUOTA_UNAVAILABLE',
+        message: 'Automatic tagging quota service is unavailable. Please enter details manually.',
+      },
+      { status: 503 }
+    );
+  }
 }

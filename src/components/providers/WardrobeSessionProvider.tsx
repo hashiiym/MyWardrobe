@@ -252,22 +252,37 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
   const completeOnboarding = useCallback(async () => {
     try {
       await repoSaveSettings({ onboardingComplete: true });
-    } catch {
+    } catch (err) {
       setRealSettings((prev) => ({ ...prev, onboardingComplete: true }));
+      showStatusBanner(
+        err instanceof Error ? err.message : 'Could not persist onboarding setting locally.'
+      );
     }
-  }, []);
+  }, [showStatusBanner]);
 
   const resetOnboardingView = useCallback(async () => {
     try {
       await repoSaveSettings({ onboardingComplete: false });
-    } catch {
+    } catch (err) {
       setRealSettings((prev) => ({ ...prev, onboardingComplete: false }));
+      showStatusBanner(
+        err instanceof Error ? err.message : 'Could not update onboarding setting locally.'
+      );
     }
-  }, []);
+  }, [showStatusBanner]);
 
-  const setAllowVisionTagging = useCallback(async (allow: boolean) => {
-    await repoSaveSettings({ allowVisionTagging: allow });
-  }, []);
+  const setAllowVisionTagging = useCallback(
+    async (allow: boolean) => {
+      try {
+        await repoSaveSettings({ allowVisionTagging: allow });
+      } catch (err) {
+        showStatusBanner(
+          err instanceof Error ? err.message : 'Could not save preference locally.'
+        );
+      }
+    },
+    [showStatusBanner]
+  );
 
   const enterDemoMode = useCallback(() => {
     setDemoStudio(INITIAL_DEMO_STUDIO);
@@ -275,10 +290,12 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       window.sessionStorage.setItem(STORAGE_KEY_DEMO, 'true');
       emitStoreChange();
     } catch {
-      // Ignore
+      showStatusBanner('Demo session flag could not be stored.');
     }
-    void repoSaveSettings({ onboardingComplete: true }).catch(() => {});
-  }, []);
+    void repoSaveSettings({ onboardingComplete: true }).catch(() => {
+      // Non-fatal while entering Demo Mode
+    });
+  }, [showStatusBanner]);
 
   const exitDemoMode = useCallback(() => {
     try {
@@ -338,9 +355,11 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         return;
       }
       setRealSettings((prev) => ({ ...prev, selectedTopId: id }));
-      void repoSaveSettings({ selectedTopId: id }).catch(() => {});
+      void repoSaveSettings({ selectedTopId: id }).catch(() => {
+        showStatusBanner('Could not persist selection locally.');
+      });
     },
-    [demoMode]
+    [demoMode, showStatusBanner]
   );
 
   const setSelectedBottomId = useCallback(
@@ -350,9 +369,11 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         return;
       }
       setRealSettings((prev) => ({ ...prev, selectedBottomId: id }));
-      void repoSaveSettings({ selectedBottomId: id }).catch(() => {});
+      void repoSaveSettings({ selectedBottomId: id }).catch(() => {
+        showStatusBanner('Could not persist selection locally.');
+      });
     },
-    [demoMode]
+    [demoMode, showStatusBanner]
   );
 
   const toggleTopLock = useCallback(() => {
@@ -362,8 +383,10 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     }
     const nextLocked = !topLocked;
     setRealSettings((prev) => ({ ...prev, topLocked: nextLocked }));
-    void repoSaveSettings({ topLocked: nextLocked }).catch(() => {});
-  }, [demoMode, topLocked]);
+    void repoSaveSettings({ topLocked: nextLocked }).catch(() => {
+      showStatusBanner('Could not persist lock state locally.');
+    });
+  }, [demoMode, showStatusBanner, topLocked]);
 
   const toggleBottomLock = useCallback(() => {
     if (demoMode) {
@@ -372,8 +395,10 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     }
     const nextLocked = !bottomLocked;
     setRealSettings((prev) => ({ ...prev, bottomLocked: nextLocked }));
-    void repoSaveSettings({ bottomLocked: nextLocked }).catch(() => {});
-  }, [bottomLocked, demoMode]);
+    void repoSaveSettings({ bottomLocked: nextLocked }).catch(() => {
+      showStatusBanner('Could not persist lock state locally.');
+    });
+  }, [bottomLocked, demoMode, showStatusBanner]);
 
   const runBestCombo = useCallback((): {
     changed: boolean;
@@ -419,7 +444,9 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
         selectedBottomId: bottomLocked ? selectedBottomId : next.bottomId,
       };
       setRealSettings((prev) => ({ ...prev, ...patch }));
-      void repoSaveSettings(patch).catch(() => {});
+      void repoSaveSettings(patch).catch(() => {
+        showStatusBanner('Could not persist Best Combo selection locally.');
+      });
     }
 
     return { changed: true };

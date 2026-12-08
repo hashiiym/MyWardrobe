@@ -19,7 +19,14 @@ import { exportBackup, importBackup } from '@/lib/storage/backup';
 import { formatLocalDateKey, getMondayOfWeek } from '@/lib/dates';
 
 function makePngBlob(label = 'png'): Blob {
-  return new Blob([`fake-png-${label}`], { type: 'image/png' });
+  // Minimal valid PNG signature + IHDR chunk (400x400 RGBA) + label trailer
+  const header = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x01, 0x90, 0x00, 0x00, 0x01, 0x90,
+    0x08, 0x06, 0x00, 0x00, 0x00,
+  ]);
+  return new Blob([header, label], { type: 'image/png' });
 }
 
 describe('wardrobeRepo & backup', () => {
@@ -221,6 +228,40 @@ describe('wardrobeRepo & backup', () => {
     await expect(importBackup('{"invalid": true}')).rejects.toThrow();
     expect(await getAllGarments()).toHaveLength(1);
 
+    // Spoofed/corrupted PNG signature must be rejected before clearing DB
+    const spoofed = {
+      ...exported,
+      garments: [
+        {
+          ...exported.garments[0]!,
+          imageBase64: btoa('not-actually-a-png'),
+        },
+      ],
+    };
+    await expect(importBackup(JSON.stringify(spoofed))).rejects.toThrow(/image signature/i);
+    expect(await getAllGarments()).toHaveLength(1);
+
+    // Cross-record broken WeekPlan reference must be rejected before clearing DB
+    const brokenRef = {
+      ...exported,
+      weeks: [
+        {
+          weekStart: '2026-12-07',
+          updatedAt: Date.now(),
+          days: [
+            { dateKey: '2026-12-07', day: 'MON', topId: 'missing-id', bottomId: null, locked: false, worn: false },
+            { dateKey: '2026-12-08', day: 'TUE', topId: null, bottomId: null, locked: false, worn: false },
+            { dateKey: '2026-12-09', day: 'WED', topId: null, bottomId: null, locked: false, worn: false },
+            { dateKey: '2026-12-10', day: 'THU', topId: null, bottomId: null, locked: false, worn: false },
+            { dateKey: '2026-12-11', day: 'FRI', topId: null, bottomId: null, locked: false, worn: false },
+            { dateKey: '2026-12-12', day: 'SAT', topId: null, bottomId: null, locked: false, worn: false },
+          ],
+        },
+      ],
+    };
+    await expect(importBackup(JSON.stringify(brokenRef))).rejects.toThrow(/missing or non-top/i);
+    expect(await getAllGarments()).toHaveLength(1);
+
     // Wipe and restore
     await resetAll();
     expect(await getAllGarments()).toHaveLength(0);
@@ -230,5 +271,7 @@ describe('wardrobeRepo & backup', () => {
     const items = await getAllGarments();
     expect(items[0]!.id).toBe(top.id);
     expect(items[0]!.name).toBe('Olive Shirt');
+    // Wear stats recalculated from validated wearEvents (0 here)
+    expect(items[0]!.wearCount).toBe(0);
   });
 });

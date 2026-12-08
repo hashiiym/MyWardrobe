@@ -103,23 +103,40 @@ Open `http://localhost:3000`.
 
 ### Environment Variables (Optional)
 
-My Wardrobe runs **fully in manual-only mode without any API keys**. To enable optional automatic attribute pre-filling via `POST /api/scan-garment`, configure server-only variables in `.env.local` (never prefix with `NEXT_PUBLIC_`):
+My Wardrobe runs **fully in manual-only mode without any API keys or Redis**. To enable optional automatic garment attribute pre-filling (`POST /api/scan-garment`), configure server-only variables in `.env.local` locally or in **Vercel Project Settings → Environment Variables** (never prefix secrets with `NEXT_PUBLIC_`):
 
 ```env
-GEMINI_API_KEY=
+# Optional vision providers (verify active model IDs in provider docs before setting)
+GEMINI_API_KEY=          # Google AI Studio key; e.g. GEMINI_MODEL=gemini-3.8-flash
 GEMINI_MODEL=
-GROQ_API_KEY=
+GROQ_API_KEY=            # Groq Console key; e.g. GROQ_VISION_MODEL=meta-llama/llama-4-scout-17b-16e-instruct
 GROQ_VISION_MODEL=
+
+# Distributed quota & rate limiting (Upstash Redis Free Tier REST API — required in production)
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
+VISION_DAILY_MAX_REQUESTS=20
+VISION_CLIENT_MAX_PER_HOUR=10
+VISION_CLIENT_BURST_MAX=4
+
+# Optional owner-only passcode for personal deployments
+VISION_OWNER_TOKEN=
 ```
+
+#### Configuring Upstash Free Tier + Vercel Production
+1. Create a free-tier Redis database in **Upstash Console** (no paid plan or billing required) and copy its **REST URL** and **REST Token**.
+2. In **Vercel → Project Settings → Environment Variables**, add `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `GEMINI_API_KEY`, `GEMINI_MODEL`, and optionally `GROQ_API_KEY`, `GROQ_VISION_MODEL`, and `VISION_OWNER_TOKEN` (keep `VISION_DAILY_MAX_REQUESTS=20`).
+3. Redeploy so the updated environment variables take effect. If Redis is not configured in production, `POST /api/scan-garment` intentionally **fails closed** (`503 QUOTA_UNAVAILABLE`) while manual garment review/saving works normally.
 
 ---
 
 ## Privacy, Camera, Offline & Licensing Notes
 
 - **Local-First Storage & Backups:** All personal garments (PNG Blobs), weekly plans, and wear logs live in your browser's IndexedDB. Browser eviction or clearing site data removes local records—use **Settings → Export Wardrobe** periodically to download a full `.json` backup (including embedded garment images), and **Import Backup** to restore safely.
-- **Camera Permissions:** Camera access (`facingMode: { ideal: 'environment' }`) is requested only when you tap capture/Photo mode. If denied or unavailable on desktop, **Upload from Gallery** works everywhere. HTTPS (or `localhost`) is required by browsers for `getUserMedia` and Service Workers.
-- **Offline Capabilities:** After visiting the built app online, the Service Worker caches the app shell and core routes (`/studio`, `/wardrobe`, `/plan`, `/settings`), and your IndexedDB wardrobe & harmony engine work offline. Browser-side background removal works offline only after its runtime/model weights are downloaded and cached by the browser; optional vision tagging always requires an active internet connection and never caches `POST /api/scan-garment`.
-- **Segmentation Library Licensing:** `@imgly/background-removal` (`v1.7.0`) is licensed under **AGPL-3.0** (`node_modules/@imgly/background-removal/LICENSE.md`). Review AGPL-3.0 source-disclosure obligations before hosting publicly on a network server, or swap the segmentation adapter in `src/lib/image/pipeline.ts` if a permissive license is required.
+- **External Image Tagging & Temporary Redis Caching:** Automatic attribute tagging (`POST /api/scan-garment`) is strictly opt-in behind explicit user consent. When invoked, a small (`<= 448px`) JPEG preview is sent over HTTPS to Gemini (primary) or Groq (fallback) and is not stored on the app server. Upstash Redis temporarily caches only a salted SHA-256 hash of client IP (for rate limiting), the daily attempt counter, and a 24-hour SHA-256 image-fingerprint → extracted JSON tag cache (`mw:vision:fp:*`) so repeat scans do not burn extra quota. Once a daily quota attempt is reserved, it stays counted even if the client aborts.
+- **Camera Permissions & Fallbacks:** Live camera capture (`facingMode: { ideal: 'environment' }`) progressively relaxes resolution/facing constraints for laptop and older mobile webcams, checks nonzero video dimensions before enabling capture, and offers **Retry Camera**, **Use Device Camera** (`capture="environment"`), and **Upload from Gallery**. HTTPS (or `localhost`) is required by browsers for `getUserMedia` and Service Workers.
+- **Offline Capabilities:** After visiting the built app online, the versioned Service Worker (`/sw.js?v=<buildId>`) caches the app shell and core routes (`/studio`, `/wardrobe`, `/plan`, `/settings`), falls back safely on unvisited `/wardrobe/[id]` routes, preserves IndexedDB across updates, and lets your wardrobe & Best Combo harmony engine run offline. Browser-side background removal works offline only after its runtime/model weights are cached by the browser; optional vision tagging always requires an active internet connection and never caches `POST /api/scan-garment`.
+- **Segmentation Library Licensing:** `@imgly/background-removal` (`v1.7.0`) is licensed under **AGPL-3.0** (`node_modules/@imgly/background-removal/LICENSE.md`). See [SECURITY_AUDIT.md](SECURITY_AUDIT.md) for the full dependency license inventory and evaluation of permissive alternatives (including `BiRefNet` size/DIS5K dataset trade-offs, `RMBG-1.4` non-commercial terms, and `MODNet` portrait scope) prior to public/commercial hosting.
 
 ---
 

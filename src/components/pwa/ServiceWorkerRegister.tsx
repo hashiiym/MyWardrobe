@@ -10,7 +10,15 @@ export interface BeforeInstallPromptEvent extends Event {
 declare global {
   interface Window {
     __myWardrobeInstallPrompt?: BeforeInstallPromptEvent | null;
+    __myWardrobeWaitingSW?: ServiceWorker | null;
   }
+}
+
+export function applyServiceWorkerUpdate(): void {
+  if (typeof window === 'undefined') return;
+  const waiting = window.__myWardrobeWaitingSW;
+  if (!waiting) return;
+  waiting.postMessage({ type: 'SKIP_WAITING' });
 }
 
 export function ServiceWorkerRegister() {
@@ -33,14 +41,46 @@ export function ServiceWorkerRegister() {
     window.addEventListener('beforeinstallprompt', onBeforeInstall);
     window.addEventListener('appinstalled', onAppInstalled);
 
+    let refreshing = false;
+    const onControllerChange = () => {
+      if (refreshing) return;
+      refreshing = true;
+      window.__myWardrobeWaitingSW = null;
+      window.dispatchEvent(new Event('my-wardrobe:sw-update-available'));
+      window.location.reload();
+    };
+
     if (process.env.NODE_ENV === 'production') {
+      const buildId = process.env.NEXT_PUBLIC_APP_BUILD_ID || 'mw-v2';
+      navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+
       navigator.serviceWorker
-        .register('/sw.js', { scope: '/' })
+        .register(`/sw.js?v=${encodeURIComponent(buildId)}`, { scope: '/' })
+        .then((reg) => {
+          const notifyWaiting = (worker: ServiceWorker | null) => {
+            if (!worker) return;
+            window.__myWardrobeWaitingSW = worker;
+            window.dispatchEvent(new Event('my-wardrobe:sw-update-available'));
+          };
+
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            notifyWaiting(reg.waiting);
+          }
+
+          reg.addEventListener('updatefound', () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', () => {
+              if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                notifyWaiting(installing);
+              }
+            });
+          });
+        })
         .catch(() => {
           // Non-fatal in environments restricting SW registration
         });
     } else {
-      // Avoid stale production service workers interfering with dev HMR
       navigator.serviceWorker
         .getRegistrations()
         .then((regs) => Promise.all(regs.map((r) => r.unregister())))
@@ -50,6 +90,7 @@ export function ServiceWorkerRegister() {
     return () => {
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       window.removeEventListener('appinstalled', onAppInstalled);
+      navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
     };
   }, []);
 

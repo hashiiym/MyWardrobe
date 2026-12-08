@@ -48,9 +48,16 @@ export function AddGarmentView() {
   const { allowVisionTagging, setAllowVisionTagging, showStatusBanner } = useWardrobeSession();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const nativeCameraInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const taggingAbortRef = useRef<AbortController | null>(null);
+  const cameraRequestIdRef = useRef(0);
+  const cameraInFlightRef = useRef<{ requestId: number; facing: 'environment' | 'user' } | null>(
+    null
+  );
+  const scanSessionIdRef = useRef(0);
 
   const requestedCategory = searchParams.get('category');
   const initialCategory: GarmentCategory | '' =
@@ -83,8 +90,10 @@ export function AddGarmentView() {
     'pending'
   );
 
-  // Tagging consent modal
+  // Tagging consent & optional owner passcode state
   const [consentPromptOpen, setConsentPromptOpen] = useState(false);
+  const [ownerTokenInput, setOwnerTokenInput] = useState('');
+  const [showPasscodeInput, setShowPasscodeInput] = useState(false);
   const [taggingBusy, setTaggingBusy] = useState(false);
   const [taggingNotice, setTaggingNotice] = useState<string | null>(null);
 
@@ -103,6 +112,8 @@ export function AddGarmentView() {
   const [saving, setSaving] = useState(false);
 
   const stopCameraTracks = useCallback(() => {
+    cameraRequestIdRef.current += 1;
+    cameraInFlightRef.current = null;
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) {
         track.stop();
@@ -114,7 +125,16 @@ export function AddGarmentView() {
     }
     setTorchOn(false);
     setTorchSupported(false);
+    setCameraState((prev) => (prev === 'active' || prev === 'requesting' ? 'idle' : prev));
   }, []);
+
+  const cancelAllScannerWork = useCallback(() => {
+    scanSessionIdRef.current += 1;
+    abortRef.current?.abort();
+    taggingAbortRef.current?.abort();
+    stopCameraTracks();
+    setTaggingBusy(false);
+  }, [stopCameraTracks]);
 
   useEffect(() => {
     if (!consentPromptOpen) return;
@@ -126,11 +146,22 @@ export function AddGarmentView() {
   }, [consentPromptOpen]);
 
   useEffect(() => {
-    return () => {
-      stopCameraTracks();
-      abortRef.current?.abort();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        stopCameraTracks();
+      }
     };
-  }, [stopCameraTracks]);
+    const onPageHide = () => {
+      stopCameraTracks();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      cancelAllScannerWork();
+    };
+  }, [cancelAllScannerWork, stopCameraTracks]);
 
   useEffect(() => {
     return () => {
@@ -144,34 +175,163 @@ export function AddGarmentView() {
     };
   }, [processedPreviewUrl]);
 
+  const waitForVideoDimensions = useCallback(
+    async (
+      video: HTMLVideoElement,
+      stream: MediaStream,
+      isStale: () => boolean
+    ): Promise<void> => {
+      const isRealStream =
+        typeof MediaStream !== 'undefined' && stream instanceof MediaStream;
+      if (!isRealStream) return;
+
+      video.srcObject = stream;
+      await video.play().catch(() => {});
+
+      if (video.videoWidth > 0 && video.videoHeight > 0) return;
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (ok: boolean, reason?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeoutId);
+          clearInterval(pollId);
+          video.removeEventListener('loadedmetadata', checkReady);
+          video.removeEventListener('loadeddata', checkReady);
+          video.removeEventListener('canplay', checkReady);
+          video.removeEventListener('resize', checkReady);
+          if (ok) resolve();
+          else reject(reason ?? new Error('Video preview returned empty dimensions.'));
+        };
+
+        const checkReady = () => {
+          if (isStale()) {
+            finish(false, new DOMException('Cancelled', 'AbortError'));
+            return;
+          }
+          if (video.videoWidth > 0 && video.videoHeight > 0) {
+            finish(true);
+          }
+        };
+
+        const timeoutId = window.setTimeout(() => {
+          const err = new Error('Camera stream produced no video frames.');
+          err.name = 'NotReadableError';
+          finish(false, err);
+        }, 4000);
+        const pollId = window.setInterval(checkReady, 80);
+
+        video.addEventListener('loadedmetadata', checkReady);
+        video.addEventListener('loadeddata', checkReady);
+        video.addEventListener('canplay', checkReady);
+        video.addEventListener('resize', checkReady);
+        checkReady();
+      });
+    },
+    []
+  );
+
   const startCamera = useCallback(
     async (requestedFacing: 'environment' | 'user' = facingMode) => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         setCameraState('unavailable');
-        setCameraError('Camera access is not supported in this browser. Use gallery upload instead.');
+        setCameraError(
+          'Browser camera API is unavailable here. Use Device Camera or Upload from Gallery below.'
+        );
         return;
       }
+
+      // Prevent duplicate concurrent initialization for the same facing mode
+      if (cameraInFlightRef.current?.facing === requestedFacing) {
+        return;
+      }
+
       stopCameraTracks();
+      const requestId = ++cameraRequestIdRef.current;
+      cameraInFlightRef.current = { requestId, facing: requestedFacing };
       setCameraState('requesting');
       setCameraError(null);
 
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
+      const constraintFallbacks: MediaStreamConstraints[] = [
+        {
           video: {
             facingMode: { ideal: requestedFacing },
             width: { ideal: 1280 },
             height: { ideal: 1600 },
           },
           audio: false,
-        });
+        },
+        {
+          video: {
+            facingMode: { ideal: requestedFacing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: false,
+        },
+        {
+          video: { facingMode: requestedFacing },
+          audio: false,
+        },
+        {
+          video: true,
+          audio: false,
+        },
+      ];
 
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
+      let acquiredStream: MediaStream | null = null;
+      let lastError: unknown = null;
+
+      try {
+        for (const constraints of constraintFallbacks) {
+          if (requestId !== cameraRequestIdRef.current) return;
+          try {
+            acquiredStream = await navigator.mediaDevices.getUserMedia(constraints);
+            break;
+          } catch (err) {
+            lastError = err;
+            const errName = err instanceof Error ? err.name : '';
+            // Permission denial or complete absence of device shouldn't retry weaker constraints
+            if (
+              errName === 'NotAllowedError' ||
+              errName === 'PermissionDeniedError' ||
+              errName === 'SecurityError'
+            ) {
+              throw err;
+            }
+          }
         }
 
-        const videoTrack = stream.getVideoTracks()[0];
+        if (!acquiredStream) {
+          throw lastError ?? new Error('Unable to acquire camera stream.');
+        }
+
+        if (requestId !== cameraRequestIdRef.current) {
+          for (const track of acquiredStream.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+
+        if (videoRef.current) {
+          await waitForVideoDimensions(
+            videoRef.current,
+            acquiredStream,
+            () => requestId !== cameraRequestIdRef.current
+          );
+        }
+
+        if (requestId !== cameraRequestIdRef.current) {
+          for (const track of acquiredStream.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+
+        streamRef.current = acquiredStream;
+
+        const videoTrack = acquiredStream.getVideoTracks()[0];
         const caps =
           videoTrack && typeof videoTrack.getCapabilities === 'function'
             ? (videoTrack.getCapabilities() as { torch?: boolean })
@@ -180,25 +340,57 @@ export function AddGarmentView() {
 
         if (navigator.mediaDevices.enumerateDevices) {
           const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-          const cams = devices.filter((d) => d.kind === 'videoinput');
-          setHasMultipleCameras(cams.length > 1);
+          if (requestId === cameraRequestIdRef.current) {
+            const cams = devices.filter((d) => d.kind === 'videoinput');
+            setHasMultipleCameras(cams.length > 1);
+          }
         }
 
-        setCameraState('active');
+        if (requestId === cameraRequestIdRef.current) {
+          setCameraState('active');
+        }
       } catch (err) {
+        if (acquiredStream) {
+          for (const track of acquiredStream.getTracks()) {
+            track.stop();
+          }
+        }
+        if (requestId !== cameraRequestIdRef.current) return;
+
         const domName = err instanceof Error ? err.name : '';
         if (domName === 'NotAllowedError' || domName === 'PermissionDeniedError') {
           setCameraState('denied');
           setCameraError(
-            'Camera permission was denied. You can upload a photo from your device instead.'
+            'Camera permission was denied. Enable camera access in browser settings and tap Retry Camera, or use Device Camera / Gallery below.'
+          );
+        } else if (domName === 'NotReadableError' || domName === 'TrackStartError') {
+          setCameraState('unavailable');
+          setCameraError(
+            'Camera is busy or produced no video frames. Close other camera apps and tap Retry Camera, or use Device Camera / Gallery.'
+          );
+        } else if (domName === 'OverconstrainedError') {
+          setCameraState('unavailable');
+          setCameraError(
+            'Camera resolution constraints are unsupported here. Tap Retry Camera or use Device Camera / Gallery.'
+          );
+        } else if (domName === 'NotFoundError' || domName === 'DevicesNotFoundError') {
+          setCameraState('unavailable');
+          setCameraError(
+            'No camera device was detected. Upload a photo from your gallery or try Device Camera.'
           );
         } else {
           setCameraState('unavailable');
-          setCameraError('No usable camera was found. Upload a photo from your gallery instead.');
+          setCameraError(
+            'Unable to start live camera preview. Tap Retry Camera or use Device Camera / Gallery.'
+          );
+        }
+      } finally {
+        if (cameraInFlightRef.current?.requestId === requestId) {
+          cameraInFlightRef.current = null;
         }
       }
     },
-    [facingMode, stopCameraTracks]
+    [facingMode, stopCameraTracks, waitForVideoDimensions]
   );
 
   const toggleTorch = async () => {
@@ -234,22 +426,42 @@ export function AddGarmentView() {
   );
 
   const runServerVisionTagging = useCallback(
-    async (taggingBlob: Blob) => {
+    async (taggingBlob: Blob, sessionId: number, passcodeOverride?: string) => {
+      if (sessionId !== scanSessionIdRef.current) return;
+      taggingAbortRef.current?.abort();
+      const tagController = new AbortController();
+      taggingAbortRef.current = tagController;
+
       setTaggingBusy(true);
       setTagStageStatus('running');
       setTaggingNotice(null);
+
       try {
         const form = new FormData();
         form.append('image', new File([taggingBlob], 'garment.jpg', { type: 'image/jpeg' }));
         if (category) form.append('categoryHint', category);
 
+        const headers: Record<string, string> = {};
+        const token = (passcodeOverride ?? ownerTokenInput).trim();
+        if (token) {
+          headers['x-wardrobe-token'] = token;
+        }
+
         const res = await fetch('/api/scan-garment', {
           method: 'POST',
           body: form,
+          headers,
+          signal: tagController.signal,
         });
+
+        // Stale/cancelled response guard
+        if (tagController.signal.aborted || sessionId !== scanSessionIdRef.current) {
+          return;
+        }
 
         const data = (await res.json().catch(() => null)) as
           | {
+              error?: string;
               tags?: {
                 name: string;
                 category: GarmentCategory;
@@ -266,8 +478,14 @@ export function AddGarmentView() {
             }
           | null;
 
+        if (sessionId !== scanSessionIdRef.current) return;
+
         if (!res.ok || !data?.tags) {
           setTagStageStatus('skipped');
+          if (res.status === 401 && data?.error === 'OWNER_AUTH_REQUIRED') {
+            setShowPasscodeInput(true);
+            setConsentPromptOpen(true);
+          }
           setTaggingNotice(
             data?.message ?? 'Automatic details unavailable. Please confirm fields manually.'
           );
@@ -277,7 +495,6 @@ export function AddGarmentView() {
         const t = data.tags;
         setName(t.name);
         setCategory(t.category);
-        // Prefer local foreground color hex if extracted, keep server colorName if valid
         setColorName(t.colorName);
         if (t.undertone !== 'unknown') setUndertone(t.undertone);
         setFabric(t.fabric);
@@ -287,19 +504,25 @@ export function AddGarmentView() {
         if (t.notes) setNotes(t.notes);
         setTagStageStatus('done');
         setTaggingNotice('Details prefilled. Review and adjust anything before saving.');
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (sessionId !== scanSessionIdRef.current) return;
         setTagStageStatus('skipped');
         setTaggingNotice('Network or tagging service unavailable. Complete details manually.');
       } finally {
-        setTaggingBusy(false);
+        if (sessionId === scanSessionIdRef.current) {
+          setTaggingBusy(false);
+        }
       }
     },
-    [category]
+    [category, ownerTokenInput]
   );
 
   const beginProcessingPipeline = useCallback(
     async (blob: Blob, suggestedName?: string) => {
       abortRef.current?.abort();
+      taggingAbortRef.current?.abort();
+      const sessionId = ++scanSessionIdRef.current;
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -320,22 +543,23 @@ export function AddGarmentView() {
         const result = await processGarmentWithBackgroundRemoval(blob, {
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || sessionId !== scanSessionIdRef.current) return;
 
         applyProcessedResult(result, suggestedName);
         setSegDone(true);
 
         if (allowVisionTagging && typeof navigator !== 'undefined' && navigator.onLine) {
-          await runServerVisionTagging(result.taggingBlob);
+          await runServerVisionTagging(result.taggingBlob, sessionId);
         } else {
           setTagStageStatus('skipped');
         }
 
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && sessionId === scanSessionIdRef.current) {
           setStep('review');
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (sessionId !== scanSessionIdRef.current) return;
         setProcessingError(
           err instanceof Error
             ? err.message
@@ -348,28 +572,39 @@ export function AddGarmentView() {
 
   const handleKeepOriginalFallback = async () => {
     if (!sourceBlob) return;
+    const sessionId = scanSessionIdRef.current;
     setProcessingError(null);
     try {
       const fallback = await processOriginalGarmentFallback(sourceBlob);
+      if (sessionId !== scanSessionIdRef.current) return;
       applyProcessedResult(fallback);
       setSegDone(true);
       setTagStageStatus('skipped');
       setTaggingNotice('Kept original photo without background removal.');
       setStep('review');
     } catch (err) {
+      if (sessionId !== scanSessionIdRef.current) return;
       setProcessingError(err instanceof Error ? err.message : 'Unable to process image.');
     }
   };
 
   const handleCancelProcessing = () => {
+    scanSessionIdRef.current += 1;
     abortRef.current?.abort();
+    taggingAbortRef.current?.abort();
+    setTaggingBusy(false);
     setStep('scan');
   };
 
   const handleCaptureFrame = async () => {
+    if (cameraState === 'requesting') return;
     const video = videoRef.current;
-    if (!video || cameraState !== 'active' || video.videoWidth === 0) {
+    if (!video || cameraState !== 'active') {
       await startCamera(facingMode);
+      return;
+    }
+    if (video.videoWidth === 0 || video.videoHeight === 0) {
+      showStatusBanner('Camera preview is still initializing. Wait a moment or use Device Camera.');
       return;
     }
 
@@ -383,6 +618,8 @@ export function AddGarmentView() {
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
     );
+    canvas.width = 0;
+    canvas.height = 0;
     stopCameraTracks();
     if (!blob) {
       showStatusBanner('Could not capture frame from camera.');
@@ -466,10 +703,7 @@ export function AddGarmentView() {
         <div className="flex items-center justify-between gap-3">
           <Link
             href="/wardrobe"
-            onClick={() => {
-              stopCameraTracks();
-              abortRef.current?.abort();
-            }}
+            onClick={cancelAllScannerWork}
             className="inline-flex items-center gap-1.5 min-h-[44px] -ml-1 text-sm text-[#A1A1AA] hover:text-[#FAFAFA]"
           >
             <ChevronLeft className="h-5 w-5" strokeWidth={1.5} />
@@ -505,22 +739,34 @@ export function AddGarmentView() {
           accept="image/jpeg,image/png,image/webp,image/*"
           onChange={(e) => void handleFileChange(e)}
           className="hidden"
-          aria-label="Upload garment photo"
+          aria-label="Upload garment photo from gallery"
+        />
+
+        <input
+          ref={nativeCameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={(e) => void handleFileChange(e)}
+          className="hidden"
+          aria-label="Capture garment photo with device camera"
         />
 
         {/* SCANNER VIEW */}
         {step === 'scan' && (
           <div className="flex flex-col gap-5">
             <div className="relative rounded-[24px] border border-white/[0.12] bg-[#0E0E10] min-h-[380px] sm:min-h-[430px] flex flex-col items-center justify-center p-6 overflow-hidden">
-              {cameraState === 'active' && (
-                <video
-                  ref={videoRef}
-                  playsInline
-                  muted
-                  autoPlay
-                  className="absolute inset-0 w-full h-full object-cover"
-                />
-              )}
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                className={
+                  cameraState === 'active'
+                    ? 'absolute inset-0 w-full h-full object-cover'
+                    : 'hidden'
+                }
+              />
 
               {/* Four crisp corner guides */}
               <div className="relative z-10 w-64 h-72 sm:w-72 sm:h-80 flex flex-col items-center justify-center p-5 text-center">
@@ -556,13 +802,31 @@ export function AddGarmentView() {
                       </>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="mt-1 min-h-[40px] px-4 rounded-full border border-white/[0.16] bg-white/[0.06] hover:bg-white/[0.12] text-xs text-[#FAFAFA] cursor-pointer"
-                    >
-                      Upload from Gallery
-                    </button>
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                      {cameraError && (
+                        <button
+                          type="button"
+                          onClick={() => void startCamera(facingMode)}
+                          className="min-h-[38px] px-3.5 rounded-full bg-[#FAFAFA] text-[#050505] text-xs font-medium cursor-pointer"
+                        >
+                          Retry Camera
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => nativeCameraInputRef.current?.click()}
+                        className="min-h-[38px] px-3.5 rounded-full border border-white/[0.16] bg-white/[0.06] hover:bg-white/[0.12] text-xs text-[#FAFAFA] cursor-pointer"
+                      >
+                        Use Device Camera
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="min-h-[38px] px-3.5 rounded-full border border-white/[0.16] bg-white/[0.06] hover:bg-white/[0.12] text-xs text-[#FAFAFA] cursor-pointer"
+                      >
+                        Upload from Gallery
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -591,7 +855,10 @@ export function AddGarmentView() {
 
               <button
                 type="button"
-                disabled={!hasMultipleCameras && cameraState !== 'active'}
+                disabled={
+                  cameraState === 'requesting' ||
+                  (!hasMultipleCameras && cameraState !== 'active')
+                }
                 onClick={() => {
                   const next = facingMode === 'environment' ? 'user' : 'environment';
                   setFacingMode(next);
@@ -766,25 +1033,44 @@ export function AddGarmentView() {
                     {taggingNotice ?? 'Optional: fill attributes using server vision or edit below.'}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={taggingBusy}
-                  onClick={() => {
-                    if (allowVisionTagging) {
-                      void runServerVisionTagging(processed.taggingBlob);
-                    } else {
-                      setConsentPromptOpen(true);
-                    }
-                  }}
-                  className="min-h-[36px] px-3.5 rounded-full border border-white/[0.14] bg-white/[0.05] hover:bg-white/[0.1] text-xs text-[#FAFAFA] shrink-0 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  {taggingBusy ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
-                  ) : (
-                    <Tag className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <div className="flex items-center gap-2 shrink-0">
+                  {taggingBusy && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        scanSessionIdRef.current += 1;
+                        taggingAbortRef.current?.abort();
+                        setTaggingBusy(false);
+                        setTagStageStatus('skipped');
+                      }}
+                      className="min-h-[36px] px-3 rounded-full border border-white/[0.14] text-xs text-[#A1A1AA] hover:text-[#FAFAFA] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
                   )}
-                  {taggingBusy ? 'Checking...' : 'Auto-fill'}
-                </button>
+                  <button
+                    type="button"
+                    disabled={taggingBusy}
+                    onClick={() => {
+                      if (allowVisionTagging && !showPasscodeInput) {
+                        void runServerVisionTagging(
+                          processed.taggingBlob,
+                          scanSessionIdRef.current
+                        );
+                      } else {
+                        setConsentPromptOpen(true);
+                      }
+                    }}
+                    className="min-h-[36px] px-3.5 rounded-full border border-white/[0.14] bg-white/[0.05] hover:bg-white/[0.1] text-xs text-[#FAFAFA] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {taggingBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                    ) : (
+                      <Tag className="h-3.5 w-3.5" strokeWidth={1.5} />
+                    )}
+                    {taggingBusy ? 'Checking...' : 'Auto-fill'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -968,6 +1254,18 @@ export function AddGarmentView() {
               A small image of this garment can be sent for automatic details. You can enter details
               yourself instead.
             </p>
+            {showPasscodeInput && (
+              <label className="block space-y-1.5">
+                <span className="text-[11px] text-[#A1A1AA]">Owner passcode</span>
+                <input
+                  type="password"
+                  value={ownerTokenInput}
+                  onChange={(e) => setOwnerTokenInput(e.target.value)}
+                  placeholder="Enter server owner passcode"
+                  className="w-full h-10 px-3 rounded-xl border border-white/[0.14] bg-[#050505] text-sm text-[#FAFAFA] focus:outline-none"
+                />
+              </label>
+            )}
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
@@ -981,7 +1279,11 @@ export function AddGarmentView() {
                 onClick={() => {
                   setConsentPromptOpen(false);
                   void setAllowVisionTagging(true);
-                  void runServerVisionTagging(processed.taggingBlob);
+                  void runServerVisionTagging(
+                    processed.taggingBlob,
+                    scanSessionIdRef.current,
+                    ownerTokenInput
+                  );
                 }}
                 className="flex-1 min-h-[44px] rounded-full bg-[#FAFAFA] text-[#050505] text-sm font-medium cursor-pointer"
               >

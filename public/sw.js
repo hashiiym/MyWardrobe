@@ -1,6 +1,8 @@
-const CACHE_VERSION = 'v1';
-const SHELL_CACHE = `my-wardrobe-shell-${CACHE_VERSION}`;
-const ASSET_CACHE = `my-wardrobe-assets-${CACHE_VERSION}`;
+const SW_URL = new URL(self.location.href);
+const CACHE_VERSION = SW_URL.searchParams.get('v') || 'mw-v2';
+const CACHE_PREFIX = 'my-wardrobe-';
+const SHELL_CACHE = `${CACHE_PREFIX}shell-${CACHE_VERSION}`;
+const ASSET_CACHE = `${CACHE_PREFIX}assets-${CACHE_VERSION}`;
 
 const CORE_ROUTES = [
   '/',
@@ -42,7 +44,11 @@ self.addEventListener('install', (event) => {
         )
       );
 
-      await self.skipWaiting();
+      // Activate immediately only on initial install (when no active worker controls clients yet).
+      // Subsequent deployments wait safely until SKIP_WAITING or natural lifecycle takeover.
+      if (!self.registration.active) {
+        await self.skipWaiting();
+      }
     })()
   );
 });
@@ -53,7 +59,10 @@ self.addEventListener('activate', (event) => {
       const keys = await caches.keys();
       await Promise.all(
         keys
-          .filter((key) => key !== SHELL_CACHE && key !== ASSET_CACHE)
+          .filter(
+            (key) =>
+              key.startsWith(CACHE_PREFIX) && key !== SHELL_CACHE && key !== ASSET_CACHE
+          )
           .map((key) => caches.delete(key))
       );
       await self.clients.claim();
@@ -80,7 +89,7 @@ self.addEventListener('fetch', (event) => {
   // Never cache API endpoints
   if (url.pathname.startsWith('/api/')) return;
 
-  // Navigation requests: Network-first, fall back to cached route -> /studio -> /offline.html
+  // Navigation requests: Network-first, with safe offline fallback including dynamic /wardrobe/[id]
   if (request.mode === 'navigate') {
     event.respondWith(
       (async () => {
@@ -98,6 +107,12 @@ self.addEventListener('fetch', (event) => {
 
           const routeMatch = await cache.match(url.pathname);
           if (routeMatch) return routeMatch;
+
+          // Dynamic garment detail route fallback when specific ID URL wasn't previously cached
+          if (url.pathname.startsWith('/wardrobe/') && url.pathname !== '/wardrobe/add') {
+            const wardrobeFallback = await cache.match('/wardrobe');
+            if (wardrobeFallback) return wardrobeFallback;
+          }
 
           const studioFallback = await cache.match('/studio');
           if (studioFallback) return studioFallback;
@@ -135,7 +150,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Other same-origin static/RSC GETs: Network-first with asset cache fallback
+  // Other same-origin static/RSC GETs: Network-first with cache fallback
   event.respondWith(
     (async () => {
       try {

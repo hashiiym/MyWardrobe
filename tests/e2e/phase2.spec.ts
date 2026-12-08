@@ -52,7 +52,7 @@ test.describe('Phase 2 Real Local-First Wardrobe E2E', () => {
 
     for (const item of fixtures) {
       await page.goto('/wardrobe/add');
-      const fileInput = page.locator('input[type="file"]');
+      const fileInput = page.getByLabel('Upload garment photo from gallery');
       await fileInput.setInputFiles(path.resolve(item.file));
 
       // Either segmentation finishes quickly or shows fallback "Keep Original Photo"
