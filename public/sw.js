@@ -3,6 +3,7 @@ const CACHE_VERSION = SW_URL.searchParams.get('v') || 'mw-v2';
 const CACHE_PREFIX = 'my-wardrobe-';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `${CACHE_PREFIX}assets-${CACHE_VERSION}`;
+const MODEL_CACHE = `${CACHE_PREFIX}models-1.7.0`;
 
 const CORE_ROUTES = [
   '/',
@@ -61,7 +62,10 @@ self.addEventListener('activate', (event) => {
         keys
           .filter(
             (key) =>
-              key.startsWith(CACHE_PREFIX) && key !== SHELL_CACHE && key !== ASSET_CACHE
+              key.startsWith(CACHE_PREFIX) &&
+              key !== SHELL_CACHE &&
+              key !== ASSET_CACHE &&
+              key !== MODEL_CACHE
           )
           .map((key) => caches.delete(key))
       );

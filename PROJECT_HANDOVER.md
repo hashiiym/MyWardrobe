@@ -1,0 +1,236 @@
+# My Wardrobe — Project Handover & Functional Optimization
+
+## RESUME HERE
+
+- **Last Completed Task:** **Phase 4C — Background Removal Repair & Performance Optimization** completed and verified (`next.config.ts`, `src/lib/image/pipeline.ts`, `src/components/scanner/AddGarmentView.tsx`, `public/sw.js`, `SECURITY_AUDIT.md`, `IMPLEMENTATION.md`).
+- **Current Implementation Status:** Core app, camera capture, local background removal (`isnet_quint8` WASM with `my-wardrobe-models-1.7.0` Cache Storage + memoized session reuse), IndexedDB storage, harmony engine, weekly planner, PWA shell, and atomic distributed API quota are implemented and verified against `next start`.
+- **Remaining Limitations & Concerns:**
+  1. **CSP `'unsafe-eval'` Concern (P1):** `next.config.ts` permits `'unsafe-eval'` + `blob:` in `script-src` so `onnxruntime-web` inside `@imgly/background-removal@1.7.0` can load its `blob:` glue and execute `new Function`. Future hardening should isolate segmentation in a dedicated worker or move to an ONNX runtime free of dynamic JS evaluation.
+  2. **Background Removal Licensing Blocker (P1):** `@imgly/background-removal@1.7.0` is **AGPL-3.0** and retains a nested `zod@^3.23.8` (`GHSA-mrhx-c7xc-m3w5`); no `< 50 MB` commercially permissive garment ONNX weight alternative is approved yet (see Section 8).
+  3. **Physical-Device Matrix Pending (P1):** Live desktop (`21.35s` cold / `7.78s` warm) and mobile viewport (`69.34s` cold) headless Chromium benchmarks passed; real Android Chrome / iOS Safari hardware sign-off and live Vision API E2E verification remain with the owner.
+- **Relevant Source Files:**
+  - `src/lib/image/pipeline.ts` — `isnet_quint8`, `withModelCacheFetch` (`my-wardrobe-models-1.7.0`, model assets only, never user photos), serialized queue, `90s` cold timeout, trim/800px PNG, alpha color extraction
+  - `src/components/scanner/AddGarmentView.tsx` — camera lifecycle (preserved), live progress stages, cancellation, review form
+  - `next.config.ts` — security headers & CSP
+  - `public/sw.js` — versioned PWA service worker (`MODEL_CACHE` preserved across updates)
+  - `src/app/api/scan-garment/route.ts` & `src/lib/vision/quota.ts` — optional server tagging & Upstash Lua quota
+- **Next Development Priorities:** Verify deployed `https://mywardrobeos.vercel.app` end-to-end on physical devices → eliminate `'unsafe-eval'` via isolated worker or compatible ONNX runtime → resolve `@imgly/background-removal` AGPL-3.0 dependency upon owner decision.
+
+---
+
+## 1. Current Project Direction
+
+- **Project:** My Wardrobe (legacy working name `FitCast` retired everywhere)
+- **Repository:** `https://github.com/hashiiym/MyWardrobe`
+- **Production URL:** `https://mywardrobeos.vercel.app`
+- **Design & Scope Directive:** The existing monochrome editorial UI (`#050505` / `#0E0E10`, frosted glass hairlines, vertically stacked independent `TOP` above `BOTTOM` Studio decks with no arrows) is **approved and frozen**. All previously proposed UI polish, glassmorphism redesigns, or onboarding overhauls are **cancelled**. Focus strictly on functionality, reliability, speed, security, and usability without changing the visual design.
+
+---
+
+## 2. Development History & Module Status
+
+| Phase / Module | Status | Notes |
+|---|---|---|
+| **Phase 1 — UI Foundation & Assets** | `COMPLETED AND VERIFIED` | Next.js App Router, Tailwind v4, self-hosted Geist fonts, supplied brand/garment assets, all routes verified at 320/390/768/1440px in `docs/qa/phase-1/`. |
+| **Phase 2 — Core Functionality & Intelligence** | `COMPLETED AND VERIFIED` | Dexie IndexedDB repo, manual upload/edit/delete CRUD, harmony engine (`scorePair`, `findBestCombo`, `generateWeek`), Mon–Sat planner, wear logging & undo. |
+| **Phase 3 — PWA & Production Readiness** | `COMPLETED AND VERIFIED` | Web App Manifest, versioned `public/sw.js`, offline shell/navigation, JSON backup export/import, `README.md`. |
+| **Phase 4 — Security & Hardening** | `COMPLETED AND VERIFIED` | Security headers, strict backup image signature/dimension/cross-record validation, camera/scanner cancellation guards, chroma-weighted color extraction, `SECURITY_AUDIT.md`. |
+| **Phase 4B.1 — Camera Compatibility** | `COMPLETED AND VERIFIED` | Owner confirmed fixed. Progressive constraint fallback, `waitForVideoDimensions`, distinct error states + `Retry Camera`, native `capture="environment"` + independent gallery input. **Preserve as-is.** |
+| **Phase 4B.2 — Distributed Quota (Upstash Lua)** | `COMPLETED AND VERIFIED` | Atomic Redis `EVAL` scripts (`LUA_RESERVE_DAILY`, `LUA_CLIENT_LIMITS`), 20/day global cap including fallback, no Vercel in-memory bypass, fingerprint cache + distributed lock. Live Vercel probe returned `502` on dummy 1×1 PNG (confirming Upstash + provider keys active). |
+| **Phase 4B.3 — Background Removal Licensing** | `BLOCKED` | `@imgly/background-removal@1.7.0` is AGPL-3.0; evaluated `BiRefNet_lite` (224 MB+, DIS5K ambiguity), `DIS`/`IS-Net` (DIS5K dataset terms), `RMBG-1.4` (non-commercial), `MODNet` (portrait-only). |
+| **Phase 4B.4 — Env & Privacy Docs** | `COMPLETED AND VERIFIED` | `.env.example` and `README.md` updated with Upstash Free Tier, Gemini/Groq model guidance, and Redis metadata privacy. |
+| **Phase 4C — Background Removal Repair & Speed** | `COMPLETED AND VERIFIED` | Fixed CSP (`blob:` + `'unsafe-eval'`), switched to `isnet_quint8` WASM, added Cache Storage caching (`my-wardrobe-models-1.7.0`, model assets only), session reuse, progress UI, and 90s timeout. Verified in live Chromium (`21.35s` desktop cold, `7.78s` desktop warm, `69.34s` mobile cold, zero console errors). |
+| **Physical-Device End-to-End Sign-off** | `IMPLEMENTED BUT UNVERIFIED` | Headless CI passed; real Android Chrome, Android PWA, iOS Safari, and Windows webcam/segmentation benchmarks remain to be verified by/with owner. |
+
+---
+
+## 3. Current Workspace State
+
+- **Git Branch:** `main`
+- **Latest Commit:** `b39535b` (`chore: phase 4 and 4b production hardening (quota, camera, pwa, backup)`)
+- **Working Tree:** Clean (0 uncommitted changes at handover creation; `PROJECT_HANDOVER.md` is newly added).
+- **Important Project Structure:**
+  ```text
+  src/
+    app/
+      api/scan-garment/route.ts          # Optional consent-gated vision tagging endpoint
+      manifest.ts                        # PWA manifest (/manifest.webmanifest)
+      page.tsx                           # Welcome & Setup onboarding (/)
+      studio/page.tsx                    # Primary Studio (/studio)
+      wardrobe/page.tsx                  # Garment grid (/wardrobe)
+      wardrobe/add/page.tsx              # Scanner -> Processing -> Review (/wardrobe/add)
+      wardrobe/[id]/page.tsx             # Detail, edit & delete (/wardrobe/[id])
+      plan/page.tsx                      # Mon–Sat planner (/plan)
+      settings/page.tsx                  # Backups, storage, install, update, Demo toggle
+    components/
+      brand/BrandMark.tsx                # Angular M SVG & wordmark lockup
+      onboarding/WelcomeSetupFlow.tsx
+      planner/PlanView.tsx
+      providers/WardrobeSessionProvider.tsx  # IndexedDB + Blob objectURL lifecycle + Demo isolation
+      pwa/ServiceWorkerRegister.tsx      # Production SW registration + update detection
+      scanner/AddGarmentView.tsx         # Camera capture, processing stages, review/save form
+      settings/SettingsView.tsx
+      shell/AppShell.tsx                 # Mobile 4-tab bar + desktop compact top nav
+      studio/{SwipeDeck,StudioView,OutfitPreviewDialog,PlanWearSheet}.tsx
+      wardrobe/{WardrobeView,GarmentDetailView}.tsx
+    lib/
+      dates.ts                           # Local YYYY-MM-DD & Monday week helpers
+      demo/demoData.ts                   # Isolated 9-item demo catalog
+      harmony/engine.ts                  # Pure local scoring, findBestCombo, generateWeek
+      image/pipeline.ts                  # File validation, @imgly/background-removal, trim/800px, color
+      storage/{db,wardrobeRepo,backup}.ts
+      vision/{schema,providers,quota,diagnostics}.ts
+    types/wardrobe.ts
+  public/
+    assets/{brand,backgrounds,garments,icons,reference}/
+    sw.js                                # Versioned service worker
+    offline.html
+  tests/
+    unit/{color-extraction,harmony,storage,vision-api}.test.ts
+    e2e/{phase2,phase3,phase4}.spec.ts
+  docs/{ASSETS,ASSET_MAP}.md, docs/qa/phase-{1,2,3}/
+  SECURITY_AUDIT.md, IMPLEMENTATION.md, README.md
+  ```
+- **Dependencies & Versions (`package.json`):**
+  - Runtime: `next@^16.5.0` (`16.5.0`), `react@^19.3.1`, `react-dom@^19.3.1`, `dexie` (installed in Phase 2), `@imgly/background-removal` (`1.7.0`, peer `onnxruntime-web@1.21.0`), `@google/genai` (`3.7.0`), `groq-sdk` (`1.6.0`), `motion@^15.0.1`, `lucide-react@^1.88.0`, `zod@^4.6.7`, `geist@^1.9.2`.
+  - Dev/Test: `typescript@^5.9.3`, `tailwindcss@^4.3.5`, `@tailwindcss/postcss@^4.3.5`, `eslint@^9.39.1`, `eslint-config-next@16.5.0`, `vitest`, `fake-indexeddb`, `@playwright/test@^1.58.2`.
+- **Existing Technical Docs:** `README.md`, `IMPLEMENTATION.md`, `SECURITY_AUDIT.md`, `docs/ASSETS.md`, `docs/ASSET_MAP.md`.
+
+---
+
+## 4. Background Removal Implementation (Phase 4C Completed)
+
+### Fixed Production Issue & Root Cause
+- **Previous Production Error:**
+  `Failed to create session: no available backend found. [wasm] TypeError: Failed to fetch dynamically imported module: blob:... Please check if the publicPath is set correctly.`
+- **Root Causes Identified:**
+  1. `next.config.ts` `script-src` omitted `blob:` (blocking `onnxruntime-web`'s dynamic `import(blob:...)` of `ort-wasm-simd-threaded.mjs`) and `'unsafe-eval'` (blocking Emscripten/ORT `new Function` execution during inference).
+  2. `src/lib/image/pipeline.ts` previously used heavier `isnet_fp16` with `1280px` PNG pre-scaling, no model Cache Storage persistence, no deterministic session reuse, and no bounded segmentation timeout.
+
+### Implemented Changes & Benchmark Results
+1. **CSP (`next.config.ts`):** Updated `script-src` to `'self' 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval' blob:` (documented in `SECURITY_AUDIT.md` as a remaining security concern to remediate later via isolated worker or runtime without dynamic evaluation).
+2. **Pipeline (`src/lib/image/pipeline.ts`) & Service Worker (`public/sw.js`):**
+   - Switched default model to quantized `isnet_quint8` on `cpu` (WASM) with pre-scale capped at `1024px` (`896px` on `deviceMemory <= 2`) and fast intermediate JPEG encoding.
+   - Added `withModelCacheFetch` (`my-wardrobe-models-1.7.0`) caching **only** immutable `GET` assets under `https://staticimgly.com/@imgly/background-removal-data/` (never user photographs), preserved across updates in `public/sw.js`.
+   - Kept configuration deterministic for `@imgly/background-removal` `InferenceSession` reuse, serialized concurrent scans, added a `90_000` ms cold-download timeout, and surfaced live stages in `AddGarmentView.tsx`.
+3. **Verified Live Chromium Benchmark (Real `staticimgly.com` Assets, `next start`):**
+   - **Desktop Cold First Scan:** `21,350 ms` → `643×800` `image/png` (`392,194` transparent pixels, `100,964` opaque garment pixels).
+   - **Desktop Warm Second Scan (Cache Storage after full reload):** `7,784 ms` (**2.74× faster**) → `653×800` `image/png` (`385,790` transparent pixels, `100,808` opaque garment pixels).
+   - **Mobile (`390×844`) Cold First Scan:** `69,339 ms`.
+   - **Console / Page Errors:** `0`.
+
+---
+
+## 5. Existing Architecture
+
+```mermaid
+flowchart LR
+  Cam["Camera / Gallery / Native Capture\n(AddGarmentView.tsx)"] --> Pre["Pre-scale & Normalize\n(pipeline.ts)"]
+  Pre --> Seg["Local ONNX/WASM Segmentation\n(@imgly/background-removal)"]
+  Seg --> Trim["Alpha Trim, <=800px PNG,\nColor Cluster & 448px JPEG"]
+  Trim -->|Explicit User Consent| API["POST /api/scan-garment\n(route.ts)"]
+  API --> Redis["Upstash Redis Lua EVAL\n(quota.ts: 20/day + 24h fp cache)"]
+  API -->|Primary| Gem["Gemini Flash (@google/genai)"]
+  API -->|Fallback| Groq["Groq Vision (groq-sdk)"]
+  Trim -->|Explicit Save| DB["Dexie / IndexedDB\n(wardrobeRepo.ts)"]
+  DB --> Studio["Studio Vertical Decks + Best Combo\n(SwipeDeck.tsx + harmony/engine.ts)"]
+  DB --> Plan["Mon-Sat Weekly Planner & Wear Logs\n(PlanView.tsx)"]
+  DB --> Backup["Validated JSON Backup\n(backup.ts)"]
+  SW["Versioned Service Worker\n(public/sw.js)"] --> Studio
+```
+
+- **Storage Layer:** All IndexedDB CRUD is isolated in `src/lib/storage/wardrobeRepo.ts` (`db.ts` schema v1: `garments`, `weeks`, `wearEvents`, `settings`). `WardrobeSessionProvider.tsx` manages `URL.createObjectURL` / deferred `revokeObjectURL` lifecycles and keeps Demo Mode strictly in session memory.
+- **Harmony & Planning:** Pure deterministic TypeScript in `src/lib/harmony/engine.ts` (`scorePair`, `findBestCombo`, `generateWeek`) with circular HSL color harmony, fit/fabric/pattern/vibe weights, freshness penalties, and lock/worn preservation.
+
+---
+
+## 6. Security & API Quota Protection
+
+All Phase 4 & 4B protections are active and **must not be weakened**:
+- **Server-Only Credentials:** `GEMINI_API_KEY`, `GROQ_API_KEY`, `UPSTASH_REDIS_REST_TOKEN`, `VISION_OWNER_TOKEN` are strictly server-only (`process.env`, zero `NEXT_PUBLIC_*` exposure).
+- **Distributed Atomic Quota (`src/lib/vision/quota.ts`):** Upstash REST `EVAL` Lua scripts (`LUA_RESERVE_DAILY`, `LUA_CLIENT_LIMITS`) enforce a global `20`/day cap (counting Gemini + Groq fallback attempts atomically; aborted attempts never refunded) and per-client burst/hourly limits keyed by salted SHA-256 IP hash.
+- **Production Fail-Closed:** When `VERCEL === '1'` or `VERCEL_ENV === 'production'`, missing Redis fails closed (`503 QUOTA_UNAVAILABLE`) and `VISION_ALLOW_IN_MEMORY_QUOTA` is ignored. Manual tagging works regardless.
+- **Deduplication & Caching:** Distributed `SET ... NX EX 20` lock + local in-flight coalescing + 24h SHA-256 fingerprint cache (`mw:vision:fp:*`) prevent duplicate provider calls.
+- **Origin & Auth:** `Sec-Fetch-Site`/`Origin` guard (`403 FORBIDDEN_ORIGIN`) + optional `crypto.timingSafeEqual` check on `VISION_OWNER_TOKEN` (`401 OWNER_AUTH_REQUIRED`).
+- **Cancellation & Diagnostics:** `request.signal` propagates to Gemini `abortSignal` and Groq `signal` (`maxRetries: 0`); `src/lib/vision/diagnostics.ts` logs only sanitized metadata (never images, keys, or raw IPs).
+- **Headers & Secrets:** `CSP`, `Permissions-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `HSTS` in `next.config.ts`; Git history (`2` commits prior to `b39535b`) scanned clean (`0` secrets).
+
+---
+
+## 7. Environment Configuration
+
+Use `.env.example` as the template (never expose actual `.env` secret values). All external services run on free tiers:
+
+| Variable | Purpose | Status / Notes |
+|---|---|---|
+| `GEMINI_API_KEY` | Google AI Studio key (primary tagging) | Configured on Vercel (free tier); optional locally |
+| `GEMINI_MODEL` | Active Gemini Flash model ID (e.g. `gemini-3.8-flash` / `gemini-3.6-flash`) | Configured on Vercel |
+| `GROQ_API_KEY` | Groq Console key (fallback tagging) | Configured on Vercel (free tier); optional locally |
+| `GROQ_VISION_MODEL` | Groq vision model ID (e.g. `meta-llama/llama-4-scout-17b-16e-instruct`) | Configured on Vercel |
+| `UPSTASH_REDIS_REST_URL` | Upstash Free Tier REST endpoint | Configured on Vercel (required in prod for `/api/scan-garment`) |
+| `UPSTASH_REDIS_REST_TOKEN` | Upstash Free Tier REST bearer token | Configured on Vercel |
+| `VISION_DAILY_MAX_REQUESTS` | Global daily provider attempt cap | Default `20` |
+| `VISION_CLIENT_MAX_PER_HOUR` | Per-client hourly cap | Default `10` |
+| `VISION_CLIENT_BURST_MAX` | Per-client 1-minute burst cap | Default `4` |
+| `VISION_ALLOW_IN_MEMORY_QUOTA` | Local/single-node dev/test fallback | Ignored on Vercel production (`VERCEL=1`) |
+| `VISION_OWNER_TOKEN` | Optional server-side passcode for owner-only tagging | Supported (`x-wardrobe-token` / Bearer) |
+
+---
+
+## 8. Licensing & Dependencies
+
+- **Current Background-Removal Package:** `@imgly/background-removal@1.7.0` (**AGPL-3.0**). Public network hosting triggers AGPL-3.0 source-disclosure obligations unless replaced or licensed commercially.
+- **Vulnerability (`npm audit`):** `2 high` in nested `node_modules/@imgly/background-removal/node_modules/zod` (`^3.23.8`, `GHSA-mrhx-c7xc-m3w5`) validating internal `ConfigSchema` only. Root `zod` is `4.6.7` (unaffected). Do **not** run `npm audit fix --force` (downgrades to breaking `1.1.5`).
+- **Permissive Alternative Evaluation (Blocker):** Direct `onnxruntime-web` (MIT) was evaluated against candidate weights: `BiRefNet_lite-ONNX` (MIT card, ~224 MB—too heavy for mobile WASM + DIS5K ambiguity), `DIS`/`IS-Net` & `U-2-Net` (Apache-2.0 code, DIS5K/DUTS-TR research dataset terms), `RMBG-1.4` (non-commercial), `MODNet` (portrait-only). **Do not swap weights or change the repo license without owner approval.**
+
+---
+
+## 9. PWA & Data Reliability
+
+- **Manifest & Install:** `src/app/manifest.ts` + `ServiceWorkerRegister.tsx` (`beforeinstallprompt` capture + iOS/Android instructions in `SettingsView.tsx`).
+- **Versioning & Updates:** `/sw.js?v=<NEXT_PUBLIC_APP_BUILD_ID>` scopes caches to `my-wardrobe-shell-<v>` and `my-wardrobe-assets-<v>`. `activate` deletes only stale `my-wardrobe-*` caches, never touches foreign caches or IndexedDB (`my-wardrobe-db`). Updates wait cleanly until user triggers `"Update Available — Apply & Reload"` in Settings.
+- **Offline:** `/studio`, `/wardrobe`, `/plan`, `/settings`, `/wardrobe/add`, dynamic `/wardrobe/[id]` fallback, harmony engine, and IndexedDB all work offline after initial visit. Never clear IndexedDB during updates or performance fixes.
+
+---
+
+## 10. Existing UI Preservation
+
+The current UI is **approved and frozen**. Preserve:
+- Angular M SVG & `My Wardrobe` branding, `#050505`/`#0E0E10` palette, Geist/Geist Mono typography, frosted glass hairlines.
+- Welcome/Setup onboarding, vertically stacked independent `TOP` above `BOTTOM` Studio decks (no arrows/chevrons/scores), `Best Combo` white CTA, Outfit Preview, Scanner corner frame, 2/3/4/5-col Wardrobe grid, Mon–Sat Weekly Plan, Settings layout.
+- Only minimal functional adjustments (e.g., real progress text, concise error recovery) are allowed.
+
+---
+
+## 11. Testing History (Latest Observed Results)
+
+| Check | Result | Scope / Conditions |
+|---|---|---|
+| `npm run typecheck` | **PASS** (0 errors) | Real (`tsc --noEmit` after Phase 4B) |
+| `npm run lint` | **PASS** (0 errors, 0 warnings) | Real (`eslint .` after Phase 4B) |
+| `npm test` (`vitest run`) | **PASS** (4 files, 22/22 tests) | Real (`fake-indexeddb`, harmony, color clustering; mocked Upstash Lua `EVAL` & providers in `vision-api.test.ts`) |
+| `npm run build` | **PASS** (10 App Router routes) | Real (`next build` production bundle) |
+| `npm run test:e2e` | **PASS** (6/6 Playwright tests, 26.0s) | Real production `next start`: canvas `captureStream()` camera, mocked `OverconstrainedError`/`NotReadableError`/`NotAllowedError`, track cleanup, scanner cancel, SW offline + dynamic `/wardrobe/[id]`, backup round-trip, 320/390/768/1440px regression |
+| **Live Camera (Physical Phone)** | **Confirmed by Owner** | Owner confirmed Phase 4B camera fix resolved black preview / Android issues |
+| **Live Background Removal (Local Prod)** | **COMPLETED AND VERIFIED** | Phase 4C verified in live Chromium against `next start` + real `staticimgly.com`: Desktop cold `21,350 ms` (`643×800` PNG, `392,194` alpha=0 pixels), Desktop warm Cache Storage `7,784 ms` (**2.74× faster**, `653×800` PNG, `385,790` alpha=0 pixels), Mobile `390×844` cold `69,339 ms`, `0` console/page errors. |
+| **Live Vision API & Upstash (Prod)** | **PARTIAL** | Live `POST /api/scan-garment` on Vercel passed origin + Redis quota and returned `502` on dummy 1×1 PNG; full garment photo tagging not yet run live |
+
+---
+
+## 12. Remaining Development Priorities
+
+1. **Physical-device & deployed verification:** Execute the physical-device checklist in `IMPLEMENTATION.md` (Android Chrome, installed Android PWA, iOS Safari, Windows webcam) and end-to-end live Vision tagging on `https://mywardrobeos.vercel.app`.
+2. **Eliminate CSP `'unsafe-eval'`:** Run local segmentation inside an isolated worker context or migrate to a compatible ONNX runtime build that does not require `new Function` / unrestricted dynamic JavaScript execution.
+3. **Resolve AGPL-3.0 dependency blocker:** Determine with the owner whether to retain AGPL-3.0 compliance or fund/approve an alternative permissive/commercial garment segmentation model.
+4. **Preserve approved UI & privacy guarantees:** Keep the existing monochrome UI frozen, camera implementation intact, and ensure Cache Storage (`my-wardrobe-models-1.7.0`) stores only immutable model/WASM assets (never user photographs).
+
+*(All prior UI redesign and Phase 5 proposals are cancelled and removed from the roadmap.)*
+
+---
+
+## 13. Instructions for the Next Development Agent
+
+1. Read this `PROJECT_HANDOVER.md` and `SECURITY_AUDIT.md` before making changes.
+2. Do **not** redesign the approved UI or rewrite the working camera capture in `AddGarmentView.tsx`.
+3. Preserve distributed Redis quota protections, IndexedDB (`my-wardrobe-db`) persistence, and model-only Cache Storage boundaries (never cache user photographs).
+4. Keep all processing local and free unless explicitly authorized by the owner.

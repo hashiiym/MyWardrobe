@@ -114,3 +114,18 @@
 5. **Production Quota & Vision Providers (after setting Upstash + Provider Env Vars on Vercel):**
    - [ ] Confirm `POST /api/scan-garment` returns `503 QUOTA_UNAVAILABLE` before Upstash vars are added, and returns `200` + prefilled fields once Upstash + Gemini/Groq keys are configured.
    - [ ] Confirm `20` daily requests exhaust with `429 QUOTA_EXHAUSTED` and manual editing continues working seamlessly.
+
+
+## Phase 4C — Background Removal Repair & Performance Optimization
+
+- **Root Cause & CSP Fix (`next.config.ts`):** `@imgly/background-removal@1.7.0` / `onnxruntime-web` dynamically `import()`s a `blob:` ES module (`ort-wasm-simd-threaded.mjs`) and executes Emscripten `new Function` glue during inference. Added `blob:` and `'unsafe-eval'` to `script-src` alongside `'wasm-unsafe-eval'`.
+- **Pipeline Optimization & Model Caching (`src/lib/image/pipeline.ts`, `public/sw.js`):**
+  - Switched default segmentation model from `isnet_fp16` to quantized `isnet_quint8` (`cpu` WASM backend) with pre-scaling capped at `1024px` (`896px` on low-memory devices) and fast JPEG intermediate encoding.
+  - Added Cache Storage caching (`my-wardrobe-models-1.7.0`) for `https://staticimgly.com/@imgly/background-removal-data/1.7.0/` via `withModelCacheFetch` (preserving `my-wardrobe-models-1.7.0` in `public/sw.js` cleanup without touching IndexedDB).
+  - Kept config deterministic so `@imgly/background-removal`'s memoized `InferenceSession` is reused across calls while dispatching live progress stages (`Preparing photo...`, `Downloading model (%)`, `Isolating garment...`, `Finalizing cutout...`) in `AddGarmentView.tsx`.
+  - Added serialized execution queue and bounded `90_000` ms cold-download timeout with cancellation/fallback recovery.
+- **Verified Live Chromium Benchmark (Real Network, `next start`):**
+  - Desktop First Scan (cold download + init + segmentation + trim/PNG): `21,350 ms` (`643×800` `image/png`, `392,194` transparent pixels, `100,964` opaque garment pixels).
+  - Desktop Second Scan (after full `page.goto`, warm Cache Storage): `7,784 ms` (**2.74× faster**, `653×800` `image/png`, `385,790` transparent pixels, `100,808` opaque garment pixels).
+  - Mobile Viewport (`390×844`, fresh isolated context, cold download): `69,339 ms`.
+  - Zero console errors and zero page errors across all benchmark runs.

@@ -23,6 +23,7 @@ import {
   processOriginalGarmentFallback,
   validateGarmentFile,
   type ProcessedGarmentImage,
+  type RemovalProgressInfo,
 } from '@/lib/image/pipeline';
 import { saveGarment } from '@/lib/storage/wardrobeRepo';
 import {
@@ -86,6 +87,7 @@ export function AddGarmentView() {
   const [processedPreviewUrl, setProcessedPreviewUrl] = useState<string | null>(null);
   const [processingError, setProcessingError] = useState<string | null>(null);
   const [segDone, setSegDone] = useState(false);
+  const [segProgressLabel, setSegProgressLabel] = useState('Removing background');
   const [tagStageStatus, setTagStageStatus] = useState<'pending' | 'running' | 'done' | 'skipped'>(
     'pending'
   );
@@ -535,6 +537,7 @@ export function AddGarmentView() {
       setProcessed(null);
       setProcessingError(null);
       setSegDone(false);
+      setSegProgressLabel('Preparing photo...');
       setTagStageStatus('pending');
       setTaggingNotice(null);
       setStep('processing');
@@ -542,6 +545,22 @@ export function AddGarmentView() {
       try {
         const result = await processGarmentWithBackgroundRemoval(blob, {
           signal: controller.signal,
+          onProgress: (info: RemovalProgressInfo) => {
+            if (controller.signal.aborted || sessionId !== scanSessionIdRef.current) return;
+            if (info.stage === 'download') {
+              const pct =
+                info.total > 0 ? Math.min(99, Math.round((info.current / info.total) * 100)) : null;
+              setSegProgressLabel(
+                pct !== null ? `Downloading model (${pct}%)` : 'Downloading model...'
+              );
+            } else if (info.stage === 'segment') {
+              setSegProgressLabel('Isolating garment...');
+            } else if (info.stage === 'finalize') {
+              setSegProgressLabel('Finalizing cutout...');
+            } else {
+              setSegProgressLabel('Preparing photo...');
+            }
+          },
         });
         if (controller.signal.aborted || sessionId !== scanSessionIdRef.current) return;
 
@@ -935,7 +954,7 @@ export function AddGarmentView() {
                 ) : (
                   <Loader2 className="h-6 w-6 text-[#FAFAFA] animate-spin shrink-0" strokeWidth={1.5} />
                 )}
-                <span>Removing background</span>
+                <span>{segDone ? 'Removing background' : segProgressLabel}</span>
               </div>
 
               <div className="flex items-center gap-3 text-sm text-[#FAFAFA]">

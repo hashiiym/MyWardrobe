@@ -4,6 +4,25 @@ export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB default cap
 export const MAX_OUTPUT_DIMENSION = 800;
 export const TAGGING_MAX_DIMENSION = 448;
 
+export type RemovalModelVariant = 'isnet_quint8' | 'isnet_fp16';
+export type RemovalDevicePreference = 'gpu' | 'cpu';
+
+export interface BackgroundRemovalTimings {
+  model: RemovalModelVariant;
+  deviceUsed: RemovalDevicePreference;
+  preProcessMs: number;
+  inferenceAndInitMs: number;
+  postProcessMs: number;
+  totalMs: number;
+}
+
+export interface RemovalProgressInfo {
+  stage: 'prepare' | 'download' | 'segment' | 'finalize';
+  key: string;
+  current: number;
+  total: number;
+}
+
 export interface ProcessedGarmentImage {
   imageBlob: Blob;
   width: number;
@@ -13,6 +32,7 @@ export interface ProcessedGarmentImage {
   colorName: string;
   undertone: Undertone;
   taggingBlob: Blob;
+  timings?: BackgroundRemovalTimings;
 }
 
 export function validateGarmentFile(file: File, maxBytes: number = MAX_UPLOAD_BYTES): void {
@@ -32,10 +52,10 @@ function getPreScaleLimitForDevice(): number {
   if (typeof navigator !== 'undefined') {
     const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
     if (typeof mem === 'number' && mem <= 2) {
-      return 960;
+      return 896;
     }
   }
-  return 1280;
+  return 1024;
 }
 
 function releaseCanvas(canvas: HTMLCanvasElement): void {
@@ -379,60 +399,279 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
   }
 }
 
-export async function processGarmentWithBackgroundRemoval(
-  inputBlob: Blob,
-  options?: { signal?: AbortSignal }
-): Promise<ProcessedGarmentImage> {
-  if (options?.signal?.aborted) {
-    throw new DOMException('Cancelled', 'AbortError');
+const DEFAULT_REMOVAL_TIMEOUT_MS = 90_000;
+const MODEL_PUBLIC_PATH = 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/';
+const MODEL_CACHE_NAME = 'my-wardrobe-models-1.7.0';
+
+let activeProgressCallback: ((info: RemovalProgressInfo) => void) | null = null;
+const preloadPromises = new Map<string, Promise<void>>();
+let queueTail: Promise<void> = Promise.resolve();
+
+async function withModelCacheFetch<T>(fn: () => Promise<T>): Promise<T> {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.fetch !== 'function' ||
+    typeof caches === 'undefined'
+  ) {
+    return fn();
   }
 
-  const preScaleMax = getPreScaleLimitForDevice();
-  const { canvas: preCanvas } = await decodeImageToCanvas(inputBlob, preScaleMax);
-  let workingBlob: Blob;
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (
+      !urlStr.startsWith('https://staticimgly.com/@imgly/background-removal-data/') ||
+      (init?.method && init.method.toUpperCase() !== 'GET')
+    ) {
+      return originalFetch(input, init);
+    }
+
+    try {
+      const cache = await caches.open(MODEL_CACHE_NAME);
+      const cached = await cache.match(urlStr);
+      if (cached) {
+        return cached;
+      }
+      const response = await originalFetch(input, init);
+      if (response && response.ok) {
+        cache.put(urlStr, response.clone()).catch(() => {});
+      }
+      return response;
+    } catch (err) {
+      // Fall back to direct fetch if Cache API fails, but rethrow network aborts/failures
+      if (err instanceof TypeError || (err instanceof DOMException && err.name === 'AbortError')) {
+        throw err;
+      }
+      return originalFetch(input, init);
+    }
+  };
+
   try {
-    workingBlob = await canvasToBlob(preCanvas, 'image/png');
+    return await fn();
   } finally {
-    releaseCanvas(preCanvas);
+    window.fetch = originalFetch;
   }
+}
 
-  if (options?.signal?.aborted) {
-    throw new DOMException('Cancelled', 'AbortError');
-  }
+function dispatchRemovalProgress(key: string, current: number, total: number): void {
+  if (!activeProgressCallback) return;
+  const stage: RemovalProgressInfo['stage'] = key.startsWith('fetch:')
+    ? 'download'
+    : key.startsWith('compute:encode')
+      ? 'finalize'
+      : key.startsWith('compute:')
+        ? 'segment'
+        : 'prepare';
+  activeProgressCallback({ stage, key, current, total });
+}
 
-  const { removeBackground } = await import('@imgly/background-removal');
-  const segmentedBlob = await removeBackground(workingBlob, {
-    model: 'isnet_fp16',
-    output: { format: 'image/png', quality: 0.92 },
+function buildRemovalConfig(model: RemovalModelVariant, device: RemovalDevicePreference) {
+  return {
+    publicPath: MODEL_PUBLIC_PATH,
+    model,
+    device,
+    output: { format: 'image/png' as const, quality: 0.92 },
+    progress: dispatchRemovalProgress,
+  };
+}
+
+/**
+ * Deduplicates model/WASM preloading and warms the memoized ONNX session inside @imgly/background-removal.
+ */
+export function preloadBackgroundRemoval(options?: {
+  model?: RemovalModelVariant;
+  device?: RemovalDevicePreference;
+}): Promise<void> {
+  const model = options?.model ?? 'isnet_quint8';
+  const device = options?.device ?? 'cpu';
+  const key = `${model}:${device}`;
+  const existing = preloadPromises.get(key);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const { preload } = await import('@imgly/background-removal');
+    await withModelCacheFetch(() => preload(buildRemovalConfig(model, device)));
+  })().catch((err) => {
+    preloadPromises.delete(key);
+    throw err;
   });
 
+  preloadPromises.set(key, promise);
+  return promise;
+}
+
+function runSerialized<T>(task: () => Promise<T>): Promise<T> {
+  const run = queueTail.then(task, task);
+  queueTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new DOMException('Cancelled', 'AbortError');
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Background removal timed out. Tap Retry Removal or Keep Original Photo.'));
+    }, timeoutMs);
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+export async function processGarmentWithBackgroundRemoval(
+  inputBlob: Blob,
+  options?: {
+    signal?: AbortSignal;
+    model?: RemovalModelVariant;
+    device?: RemovalDevicePreference;
+    timeoutMs?: number;
+    onProgress?: (info: RemovalProgressInfo) => void;
+  }
+): Promise<ProcessedGarmentImage> {
+  const totalStart = performance.now();
+  const model: RemovalModelVariant = options?.model ?? 'isnet_quint8';
+  const requestedDevice: RemovalDevicePreference = options?.device ?? 'cpu';
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REMOVAL_TIMEOUT_MS;
+
   if (options?.signal?.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
   }
 
-  const trimmed = await trimAndNormalizeCutout(segmentedBlob);
-  try {
-    const ctx = trimmed.canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas unavailable.');
+  return runSerialized(async () => {
+    if (options?.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
 
-    const colorHex = extractDominantColor(ctx, trimmed.width, trimmed.height, true);
-    const { colorName, undertone } = describeHexColor(colorHex);
-    const imageBlob = await canvasToBlob(trimmed.canvas, 'image/png');
-    const taggingBlob = await createTaggingCompositeBlob(trimmed.canvas);
+    const preStart = performance.now();
+    options?.onProgress?.({ stage: 'prepare', key: 'prepare:decode', current: 0, total: 1 });
 
-    return {
-      imageBlob,
-      width: trimmed.width,
-      height: trimmed.height,
-      cutoutStatus: trimmed.hasAlphaTransparency ? 'transparent' : 'original',
-      colorHex,
-      colorName,
-      undertone,
-      taggingBlob,
-    };
-  } finally {
-    releaseCanvas(trimmed.canvas);
-  }
+    const preScaleMax = getPreScaleLimitForDevice();
+    const { canvas: preCanvas } = await decodeImageToCanvas(inputBlob, preScaleMax);
+    let workingBlob: Blob;
+    try {
+      // JPEG encoding/decoding is much faster than PNG for opaque source camera photos
+      // while preserving full visual fidelity for 1024x1024 segmentation.
+      workingBlob = await canvasToBlob(preCanvas, 'image/jpeg', 0.92);
+    } finally {
+      releaseCanvas(preCanvas);
+    }
+    const preProcessMs = Math.round(performance.now() - preStart);
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+
+    const inferenceStart = performance.now();
+    let deviceUsed: RemovalDevicePreference = requestedDevice;
+    let segmentedBlob: Blob;
+
+    activeProgressCallback = options?.onProgress ?? null;
+    try {
+      const { removeBackground } = await import('@imgly/background-removal');
+      segmentedBlob = await withModelCacheFetch(async () => {
+        try {
+          return await withTimeout(
+            removeBackground(workingBlob, buildRemovalConfig(model, requestedDevice)),
+            timeoutMs,
+            options?.signal
+          );
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw err;
+          }
+          if (requestedDevice === 'gpu') {
+            deviceUsed = 'cpu';
+            return await withTimeout(
+              removeBackground(workingBlob, buildRemovalConfig(model, 'cpu')),
+              timeoutMs,
+              options?.signal
+            );
+          }
+          throw err;
+        }
+      });
+    } finally {
+      activeProgressCallback = null;
+    }
+    const inferenceAndInitMs = Math.round(performance.now() - inferenceStart);
+
+    if (options?.signal?.aborted) {
+      throw new DOMException('Cancelled', 'AbortError');
+    }
+
+    const postStart = performance.now();
+    const trimmed = await trimAndNormalizeCutout(segmentedBlob);
+    try {
+      const ctx = trimmed.canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('Canvas unavailable.');
+
+      const colorHex = extractDominantColor(ctx, trimmed.width, trimmed.height, true);
+      const { colorName, undertone } = describeHexColor(colorHex);
+      const imageBlob = await canvasToBlob(trimmed.canvas, 'image/png');
+      const taggingBlob = await createTaggingCompositeBlob(trimmed.canvas);
+      const postProcessMs = Math.round(performance.now() - postStart);
+      const totalMs = Math.round(performance.now() - totalStart);
+
+      return {
+        imageBlob,
+        width: trimmed.width,
+        height: trimmed.height,
+        cutoutStatus: trimmed.hasAlphaTransparency ? 'transparent' : 'original',
+        colorHex,
+        colorName,
+        undertone,
+        taggingBlob,
+        timings: {
+          model,
+          deviceUsed,
+          preProcessMs,
+          inferenceAndInitMs,
+          postProcessMs,
+          totalMs,
+        },
+      };
+    } finally {
+      releaseCanvas(trimmed.canvas);
+    }
+  });
 }
 
 export async function processOriginalGarmentFallback(

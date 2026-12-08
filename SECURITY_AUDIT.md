@@ -59,3 +59,12 @@ My Wardrobe keeps all user garments, weekly plans, and wear history locally in I
 ## 5. Remaining Limitations & Hardware Checklist Status
 
 - **Hardware / Live Provider Boundary:** Headless Chromium Playwright tests used `canvas.captureStream()` and mocked `getUserMedia` errors (`OverconstrainedError`, `NotReadableError`, `NotAllowedError`), blocked `staticimgly.com` CDN for deterministic offline fallback, and mocked Upstash/provider calls in unit tests. **Physical device camera/torch hardware, live ONNX CDN segmentation downloads, live Upstash Redis REST, and live Gemini/Groq API responses are NOT claimed as tested here** and require running the physical-device checklist in `IMPLEMENTATION.md`.
+
+
+## Phase 4C Security & Runtime Update
+
+- **CSP Weakening — `'unsafe-eval'` Remaining Security Concern (`next.config.ts`):** `script-src` currently allows `'self' 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval' blob:`. This CSP is **NOT fully hardened**: `'unsafe-eval'` was required in addition to `blob:` because `onnxruntime-web` bundled inside `@imgly/background-removal@1.7.0` dynamically imports `blob:` WASM JS glue and invokes `new Function` during session execution in Chromium (`Evaluating a string as JavaScript violates...`). All other directives (`object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`, `Permissions-Policy`) remain strict.
+- **Future Remediation (Remove `'unsafe-eval'`):** Run segmentation inside a dedicated, origin-isolated Web Worker (`worker-src` / sandboxed execution) or migrate to an ONNX Runtime Web / WASM build configured not to use dynamic `new Function` / string evaluation so `'unsafe-eval'` can be removed from the main-document `script-src`.
+- **Model Cache Scope & Privacy (`src/lib/image/pipeline.ts`, `public/sw.js`):** `withModelCacheFetch` (`my-wardrobe-models-1.7.0`) caches **only** immutable `GET` requests under `https://staticimgly.com/@imgly/background-removal-data/`. User photographs, canvas blobs, and garment images are **never** written to Cache Storage (or SW caches). `public/sw.js` `activate` preserves `my-wardrobe-models-1.7.0` and deletes only stale `my-wardrobe-*` caches without touching IndexedDB.
+- **Verification Scope:** `npm run typecheck`, `npm run lint`, `npm test` (22/22), `npm run build`, `npm run test:e2e` (6/6), and a live Chromium background-removal benchmark against real `staticimgly.com` assets all passed after final edits.
+
