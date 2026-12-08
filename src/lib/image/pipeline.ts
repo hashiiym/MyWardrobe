@@ -7,6 +7,7 @@ export const TAGGING_MAX_DIMENSION = 448;
 
 export type RemovalModelVariant = 'isnet_quint8' | 'isnet_fp16';
 export type RemovalDevicePreference = 'gpu' | 'cpu';
+export type RemovalQualityMode = 'fast' | 'high';
 
 export interface BackgroundRemovalTimings {
   model: RemovalModelVariant;
@@ -24,12 +25,25 @@ export interface RemovalProgressInfo {
   total: number;
 }
 
+export interface MaskQualityReport {
+  foregroundCoverage: number;
+  lowAlphaNoiseRatio: number;
+  componentCount: number;
+  smallFragmentCount: number;
+  removedSpecklePixels: number;
+  filledPinholePixels: number;
+  borderContactRatio: number;
+  qualityWarning: string | null;
+}
+
 export interface ProcessedGarmentImage {
   imageBlob: Blob;
   thumbBlob: Blob;
   width: number;
   height: number;
   cutoutStatus: 'transparent' | 'original';
+  qualityModeUsed?: RemovalQualityMode;
+  qualityReport?: MaskQualityReport;
   colorHex: string;
   colorName: string;
   undertone: Undertone;
@@ -318,14 +332,265 @@ async function createTaggingCompositeBlob(sourceCanvas: HTMLCanvasElement): Prom
   }
 }
 
+function getDefaultQualityMode(): RemovalQualityMode {
+  if (typeof navigator !== 'undefined') {
+    const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+    if (typeof mem === 'number' && mem <= 2) {
+      return 'fast';
+    }
+  }
+  return 'high';
+}
+
+function detectCanvasBorderTransparency(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number
+): boolean {
+  const data = ctx.getImageData(0, 0, width, height).data;
+  let borderSamples = 0;
+  let transparentBorder = 0;
+  const stepX = Math.max(1, Math.floor(width / 40));
+  const stepY = Math.max(1, Math.floor(height / 40));
+
+  for (let x = 0; x < width; x += stepX) {
+    borderSamples += 2;
+    if ((data[x * 4 + 3] ?? 255) <= 12) transparentBorder += 1;
+    if ((data[((height - 1) * width + x) * 4 + 3] ?? 255) <= 12) transparentBorder += 1;
+  }
+  for (let y = 0; y < height; y += stepY) {
+    borderSamples += 2;
+    if ((data[y * width * 4 + 3] ?? 255) <= 12) transparentBorder += 1;
+    if ((data[(y * width + (width - 1)) * 4 + 3] ?? 255) <= 12) transparentBorder += 1;
+  }
+
+  return borderSamples > 0 && transparentBorder / borderSamples >= 0.45;
+}
+
 /**
- * Trims transparent borders with modest padding and downscales to max 800px without upscaling.
+ * Performs conservative alpha mask refinement:
+ * 1) Suppresses faint background haze without jagged clipping of soft antialiased edges.
+ * 2) Removes isolated background speckles via 8-connected component analysis while keeping
+ *    legitimate garment parts/details (collars, buttons, cuffs) near the primary garment body.
+ * 3) Conservatively heals 1-2px interior pinholes where >=7 of 8 neighbors are solidly opaque.
+ */
+export function refineAlphaMask(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): MaskQualityReport {
+  const total = width * height;
+  if (total === 0) {
+    return {
+      foregroundCoverage: 0,
+      lowAlphaNoiseRatio: 0,
+      componentCount: 0,
+      smallFragmentCount: 0,
+      removedSpecklePixels: 0,
+      filledPinholePixels: 0,
+      borderContactRatio: 0,
+      qualityWarning: 'Mask is empty.',
+    };
+  }
+
+  // Pass 1: Smooth low-alpha background haze suppression (preserves antialiased edges 20..255)
+  let lowAlphaBeforeCount = 0;
+  const fgBinary = new Uint8Array(total);
+  for (let i = 0; i < total; i += 1) {
+    const aIdx = i * 4 + 3;
+    const a = data[aIdx] ?? 0;
+    if (a > 0 && a <= 34) lowAlphaBeforeCount += 1;
+    if (a <= 18) {
+      data[aIdx] = 0;
+    } else if (a < 34) {
+      // Smooth ramp from 0..34 instead of hard binary cut
+      const t = (a - 18) / 16;
+      const nextA = Math.round(t * 34);
+      data[aIdx] = nextA;
+      if (nextA >= 28) fgBinary[i] = 1;
+    } else {
+      fgBinary[i] = 1;
+    }
+  }
+
+  // Pass 2: Connected-component filtering (keep main garment + substantial or nearby details)
+  interface ComponentInfo {
+    pixels: number[];
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  }
+
+  const visited = new Uint8Array(total);
+  const components: ComponentInfo[] = [];
+  const stack: number[] = [];
+
+  for (let i = 0; i < total; i += 1) {
+    if (fgBinary[i] === 0 || visited[i] === 1) continue;
+    visited[i] = 1;
+    stack.push(i);
+    const pixels: number[] = [];
+    let minX = width;
+    let minY = height;
+    let maxX = -1;
+    let maxY = -1;
+
+    while (stack.length > 0) {
+      const idx = stack.pop()!;
+      pixels.push(idx);
+      const x = idx % width;
+      const y = (idx - x) / width;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= width) continue;
+          const nIdx = ny * width + nx;
+          if (fgBinary[nIdx] === 1 && visited[nIdx] === 0) {
+            visited[nIdx] = 1;
+            stack.push(nIdx);
+          }
+        }
+      }
+    }
+    components.push({ pixels, minX, minY, maxX, maxY });
+  }
+
+  components.sort((a, b) => b.pixels.length - a.pixels.length);
+  const primary = components[0];
+  let removedSpecklePixels = 0;
+  let keptComponents = 0;
+  let smallFragmentCount = 0;
+
+  if (primary) {
+    const primarySize = primary.pixels.length;
+    const substantialThreshold = Math.max(48, Math.round(primarySize * 0.035));
+    const detailProx = Math.max(12, Math.round(Math.max(width, height) * 0.025));
+
+    for (let c = 0; c < components.length; c += 1) {
+      const comp = components[c]!;
+      const size = comp.pixels.length;
+      const nearPrimary =
+        comp.maxX >= primary.minX - detailProx &&
+        comp.minX <= primary.maxX + detailProx &&
+        comp.maxY >= primary.minY - detailProx &&
+        comp.minY <= primary.maxY + detailProx;
+
+      const keep =
+        c === 0 ||
+        size >= substantialThreshold ||
+        (nearPrimary && size >= 12);
+
+      if (keep) {
+        keptComponents += 1;
+        if (c > 0 && size < substantialThreshold) {
+          smallFragmentCount += 1;
+        }
+      } else {
+        smallFragmentCount += 1;
+        for (const pIdx of comp.pixels) {
+          data[pIdx * 4 + 3] = 0;
+          fgBinary[pIdx] = 0;
+          removedSpecklePixels += 1;
+        }
+      }
+    }
+  }
+
+  // Pass 3: Conservative pinhole healing for tiny 1px fabric gaps surrounded by >=7 opaque neighbors
+  let filledPinholePixels = 0;
+  const pinholeEdits: Array<{ idx: number; alpha: number }> = [];
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const idx = y * width + x;
+      const a = data[idx * 4 + 3] ?? 0;
+      if (a >= 160) continue;
+
+      let solidNeighbors = 0;
+      let alphaSum = 0;
+      for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          if (dx === 0 && dy === 0) continue;
+          const na = data[((y + dy) * width + (x + dx)) * 4 + 3] ?? 0;
+          if (na >= 180) {
+            solidNeighbors += 1;
+            alphaSum += na;
+          }
+        }
+      }
+
+      if (solidNeighbors >= 7) {
+        pinholeEdits.push({ idx, alpha: Math.round(alphaSum / solidNeighbors) });
+      }
+    }
+  }
+  for (const edit of pinholeEdits) {
+    data[edit.idx * 4 + 3] = edit.alpha;
+    filledPinholePixels += 1;
+  }
+
+  // Measure final refined mask health
+  let foregroundPixels = 0;
+  let lowAlphaAfter = 0;
+  let borderPixels = 0;
+  let borderForeground = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = y * width + x;
+      const a = data[idx * 4 + 3] ?? 0;
+      if (a > 0 && a <= 34) lowAlphaAfter += 1;
+      if (a >= 36) foregroundPixels += 1;
+      if (x < 2 || x >= width - 2 || y < 2 || y >= height - 2) {
+        borderPixels += 1;
+        if (a >= 60) borderForeground += 1;
+      }
+    }
+  }
+
+  const foregroundCoverage = foregroundPixels / total;
+  const lowAlphaNoiseRatio = Math.max(lowAlphaAfter, lowAlphaBeforeCount * 0.5) / total;
+  const borderContactRatio = borderPixels > 0 ? borderForeground / borderPixels : 0;
+
+  let qualityWarning: string | null = null;
+  if (foregroundCoverage < 0.04) {
+    qualityWarning = 'Too little garment foreground remained. Retry with Higher Quality or Keep Original Photo.';
+  } else if (foregroundCoverage > 0.94) {
+    qualityWarning = 'Background could not be separated cleanly. Retry or Keep Original Photo.';
+  } else if (smallFragmentCount > 14 || (lowAlphaBeforeCount / total > 0.08 && removedSpecklePixels / total > 0.03)) {
+    qualityWarning = 'Residual background noise was cleaned up; verify edges or retry with Higher Quality.';
+  } else if (borderContactRatio > 0.45 && keptComponents > 4) {
+    qualityWarning = 'Background residue may remain near frame edges.';
+  }
+
+  return {
+    foregroundCoverage,
+    lowAlphaNoiseRatio,
+    componentCount: keptComponents,
+    smallFragmentCount,
+    removedSpecklePixels,
+    filledPinholePixels,
+    borderContactRatio,
+    qualityWarning,
+  };
+}
+
+/**
+ * Refines alpha mask, removes speckles, trims transparent borders with modest padding, and downscales <= 768px.
  */
 async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
   canvas: HTMLCanvasElement;
   width: number;
   height: number;
   hasAlphaTransparency: boolean;
+  qualityReport: MaskQualityReport;
 }> {
   const { canvas, width, height } = await decodeImageToCanvas(segmentedBlob, 1400);
   try {
@@ -334,6 +599,9 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
 
     const imageData = ctx.getImageData(0, 0, width, height);
     const data = imageData.data;
+
+    const qualityReport = refineAlphaMask(data, width, height);
+    ctx.putImageData(imageData, 0, 0);
 
     let minX = width;
     let minY = height;
@@ -344,7 +612,7 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x++) {
         const a = data[(y * width + x) * 4 + 3] ?? 0;
-        if (a <= 14) {
+        if (a <= 22) {
           transparentPixels += 1;
         } else {
           if (x < minX) minX = x;
@@ -395,6 +663,7 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
       width: outW,
       height: outH,
       hasAlphaTransparency: transparentPixels > 0,
+      qualityReport,
     };
   } finally {
     releaseCanvas(canvas);
@@ -486,7 +755,7 @@ export function preloadBackgroundRemoval(options?: {
   model?: RemovalModelVariant;
   device?: RemovalDevicePreference;
 }): Promise<void> {
-  const model = options?.model ?? 'isnet_quint8';
+  const model = options?.model ?? 'isnet_fp16';
   const device = options?.device ?? 'cpu';
   const key = `${model}:${device}`;
   const existing = preloadPromises.get(key);
@@ -622,15 +891,22 @@ export async function processGarmentWithBackgroundRemoval(
   options?: {
     signal?: AbortSignal;
     model?: RemovalModelVariant;
+    qualityMode?: RemovalQualityMode;
+    preprocessFormat?: 'png' | 'jpeg';
     device?: RemovalDevicePreference;
     timeoutMs?: number;
     onProgress?: (info: RemovalProgressInfo) => void;
   }
 ): Promise<ProcessedGarmentImage> {
   const totalStart = performance.now();
-  const model: RemovalModelVariant = options?.model ?? 'isnet_quint8';
+  const qualityModeUsed: RemovalQualityMode =
+    options?.qualityMode ??
+    (options?.model === 'isnet_quint8' ? 'fast' : options?.model === 'isnet_fp16' ? 'high' : getDefaultQualityMode());
+  const model: RemovalModelVariant =
+    options?.model ?? (qualityModeUsed === 'high' ? 'isnet_fp16' : 'isnet_quint8');
   const requestedDevice: RemovalDevicePreference = options?.device ?? 'cpu';
   const timeoutMs = options?.timeoutMs ?? DEFAULT_REMOVAL_TIMEOUT_MS;
+  const preprocessFormat = options?.preprocessFormat ?? 'png';
 
   if (options?.signal?.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
@@ -644,13 +920,25 @@ export async function processGarmentWithBackgroundRemoval(
     const preStart = performance.now();
     options?.onProgress?.({ stage: 'prepare', key: 'prepare:decode', current: 0, total: 1 });
 
-    const preScaleMax = getPreScaleLimitForDevice();
-    const { canvas: preCanvas } = await decodeImageToCanvas(inputBlob, preScaleMax);
+    const preScaleMax =
+      qualityModeUsed === 'high'
+        ? Math.max(getPreScaleLimitForDevice(), 1200)
+        : getPreScaleLimitForDevice();
+    const { canvas: preCanvas, width: preW, height: preH } = await decodeImageToCanvas(
+      inputBlob,
+      preScaleMax
+    );
     let workingBlob: Blob;
+    let alreadyCutout = false;
     try {
-      // JPEG encoding/decoding is much faster than PNG for opaque source camera photos
-      // while preserving full visual fidelity for 1024x1024 segmentation.
-      workingBlob = await canvasToBlob(preCanvas, 'image/jpeg', 0.92);
+      const preCtx = preCanvas.getContext('2d', { willReadFrequently: true });
+      if (preCtx && detectCanvasBorderTransparency(preCtx, preW, preH)) {
+        alreadyCutout = true;
+      }
+      workingBlob =
+        preprocessFormat === 'png'
+          ? await canvasToBlob(preCanvas, 'image/png')
+          : await canvasToBlob(preCanvas, 'image/jpeg', 0.92);
     } finally {
       releaseCanvas(preCanvas);
     }
@@ -664,33 +952,38 @@ export async function processGarmentWithBackgroundRemoval(
     let deviceUsed: RemovalDevicePreference = requestedDevice;
     let segmentedBlob: Blob;
 
-    activeProgressCallback = options?.onProgress ?? null;
-    try {
-      const { removeBackground } = await import('@imgly/background-removal');
-      segmentedBlob = await withModelCacheFetch(async () => {
-        try {
-          return await withTimeout(
-            removeBackground(workingBlob, buildRemovalConfig(model, requestedDevice)),
-            timeoutMs,
-            options?.signal
-          );
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
-            throw err;
-          }
-          if (requestedDevice === 'gpu') {
-            deviceUsed = 'cpu';
+    if (alreadyCutout) {
+      options?.onProgress?.({ stage: 'finalize', key: 'compute:encode', current: 3, total: 4 });
+      segmentedBlob = workingBlob;
+    } else {
+      activeProgressCallback = options?.onProgress ?? null;
+      try {
+        const { removeBackground } = await import('@imgly/background-removal');
+        segmentedBlob = await withModelCacheFetch(async () => {
+          try {
             return await withTimeout(
-              removeBackground(workingBlob, buildRemovalConfig(model, 'cpu')),
+              removeBackground(workingBlob, buildRemovalConfig(model, requestedDevice)),
               timeoutMs,
               options?.signal
             );
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
+              throw err;
+            }
+            if (requestedDevice === 'gpu') {
+              deviceUsed = 'cpu';
+              return await withTimeout(
+                removeBackground(workingBlob, buildRemovalConfig(model, 'cpu')),
+                timeoutMs,
+                options?.signal
+              );
+            }
+            throw err;
           }
-          throw err;
-        }
-      });
-    } finally {
-      activeProgressCallback = null;
+        });
+      } finally {
+        activeProgressCallback = null;
+      }
     }
     const inferenceAndInitMs = Math.round(performance.now() - inferenceStart);
 
@@ -707,7 +1000,7 @@ export async function processGarmentWithBackgroundRemoval(
       const colorHex = extractDominantColor(ctx, trimmed.width, trimmed.height, true);
       const { colorName, undertone } = describeHexColor(colorHex);
       const [imageBlob, thumbBlob, taggingBlob] = await Promise.all([
-        encodePreferredStorageBlob(trimmed.canvas, 0.86),
+        encodePreferredStorageBlob(trimmed.canvas, 0.9),
         createThumbnailFromCanvas(trimmed.canvas, THUMB_MAX_DIMENSION),
         createTaggingCompositeBlob(trimmed.canvas),
       ]);
@@ -720,6 +1013,8 @@ export async function processGarmentWithBackgroundRemoval(
         width: trimmed.width,
         height: trimmed.height,
         cutoutStatus: trimmed.hasAlphaTransparency ? 'transparent' : 'original',
+        qualityModeUsed,
+        qualityReport: trimmed.qualityReport,
         colorHex,
         colorName,
         undertone,

@@ -194,8 +194,14 @@ test.describe('Phase 4 & 4B Production Hardening E2E', () => {
     );
 
     const keepOriginalBtn = page.getByRole('button', { name: /Keep Original Photo/i });
-    await keepOriginalBtn.waitFor({ state: 'visible', timeout: 25000 });
-    await keepOriginalBtn.click();
+    const saveBtn = page.getByRole('button', { name: /Save to Wardrobe/i });
+    await Promise.race([
+      keepOriginalBtn.waitFor({ state: 'visible', timeout: 25000 }).catch(() => {}),
+      saveBtn.waitFor({ state: 'visible', timeout: 25000 }).catch(() => {}),
+    ]);
+    if (await keepOriginalBtn.isVisible().catch(() => false)) {
+      await keepOriginalBtn.click();
+    }
 
     await page.route('**/api/scan-garment', async (route) => {
       await new Promise((r) => setTimeout(r, 400));

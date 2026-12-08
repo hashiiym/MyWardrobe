@@ -194,3 +194,32 @@
   - `npm test`: **PASS** (4 files, **24/24** unit tests)
   - `npm run build`: **PASS** (10 App Router routes)
   - `npm run test:e2e`: **PASS** (**10/10** Playwright tests in `27.0s`, including [phase4e.spec.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/tests/e2e/phase4e.spec.ts))
+
+
+## Phase 4C.1 — Background Removal Quality Hotfix
+
+- **Confirmed Root Cause of Cutout Quality Degradation:**
+  1. Switching to 8-bit quantized `isnet_quint8` in Phase 4C caused severe segmentation failure on low-contrast garments (`white-shirt` on cream `#ebe7e0 -> #d8d2c7`, `beige-cargo` on cream, `blue-jeans` on concrete), leaving `564–928` disconnected background speckle fragments (`11.6%–12.95%` low-alpha noise, `12.8%–16.1%` mid-alpha noise), pockmarked fabric regions, and bloated WebP file sizes (`148–230 KB`).
+  2. Lossy JPEG (`0.92`) preprocessing stripped input alpha and added compression ringing around subtle edges; `trimAndNormalizeCutout` used a weak `a <= 14` bounding box and `transparentPixels > 0` check without mask refinement, leaving top/edge haze (`floral-shirt` stretched to `688×768`) and stray background islands intact.
+
+- **Model & Pipeline Improvements ([pipeline.ts](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/lib/image/pipeline.ts), [AddGarmentView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/scanner/AddGarmentView.tsx)):**
+  - **Adaptive Default Strategy:** Defaulted normal devices (`deviceMemory > 2` or unset) to `isnet_fp16` (`high` quality) + lossless `image/png` preprocessing at `<= 1200px`, while keeping `isnet_quint8` (`fast`) for `deviceMemory <= 2` or `?quality=fast`, plus a one-tap **Retry Higher Quality** control on Review when fast mode or a mask warning occurs (avoiding eager dual-model startup downloads).
+  - **Alpha Mask Refinement (`refineAlphaMask()`):** Smooth low-alpha background haze suppression (`a <= 18 -> 0`, soft smoothstep `19..34` preserving soft edges), 8-connected component filtering keeping substantial regions and nearby garment details (buttons, cuffs, collars) while removing stray background speckles, conservative 3×3 interior pinhole healing (`>= 7` opaque neighbors), tight crop bounds computed on the refined mask before `<= 768px` master WebP (`0.90`) + `<= 300px` thumbnail encoding, and transparent input preservation (`detectCanvasBorderTransparency`).
+  - **Mask Quality Validation:** Replaced `transparentPixels > 0` checks with `MaskQualityReport` (`foregroundCoverage`, `lowAlphaNoiseRatio`, `componentCount`, `smallFragmentCount`, `borderContactRatio`, and actionable `qualityWarning`).
+
+- **7-Garment Benchmark Comparison (`next start`, Real CDN Inference, `docs/qa/phase-4c1/`):**
+  - `white-shirt` (low-contrast cream): `847` components (`202 KB`) → **`1` component, `0` speckles, `57.4 KB` WebP (`IoU 0.9860`, `Dice 0.9930`)**, `9.0–37.8s` cold / cached.
+  - `black-shirt` (dark slate): `31.6 KB` → **`53.6 KB`, `1` component, `0` speckles (`IoU 0.9919`, `Dice 0.9959`), `9.1s–9.3s` cached**.
+  - `floral-shirt` (cluttered room + floral overlay): raw `fp16` `688×768` (`4.97%` haze) → **`601×606` (`0.27%` haze), `1` component, `0` speckles, `69.4 KB` (`IoU 0.9955`, `Dice 0.9977`), `9.8s`**.
+  - `checked-shirt` (wood floor): **`1` component, `0` speckles, `90.3 KB` (`IoU 0.9930`, `Dice 0.9965`), `9.3s`**.
+  - `striped-shirt` (cluttered room + stripes): **`1` component, `0` speckles, `63.6 KB` (`IoU 0.9928`, `Dice 0.9964`), `9.1s`**.
+  - `blue-jeans` (concrete): `564` components (`147.6 KB`) → **`1` component, `0` speckles, `73.2 KB` (`IoU 0.9957`, `Dice 0.9979`), `9.1s–9.3s`**.
+  - `beige-cargo` (low-contrast cream): `928` components (`230.5 KB`) → **`1` component, `0` speckles, `52.2 KB` (`IoU 0.9883`, `Dice 0.9941`), `9.0s`**.
+  - **Storage Impact:** Removing background noise cut low-contrast output blobs by `64%–77%` (`202–230 KB` → `52–57 KB`) and keeps master WebP files `52–90 KB` cleanly; `isnet_fp16` adds ~`84 MB` once to `my-wardrobe-models-1.7.0` Cache Storage (manageable in Settings -> Clear Model Cache).
+
+- **Phase 4C.1 Regression Results:**
+  - `npm run typecheck`: **PASS**
+  - `npm run lint`: **PASS**
+  - `npm test`: **PASS** (5 files, **26/26** tests including `tests/unit/mask-refinement.test.ts`)
+  - `npm run build`: **PASS**
+  - `npm run test:e2e`: **PASS** (**12/12** Playwright tests in `26.7s`, including `tests/e2e/phase4c1.spec.ts`)

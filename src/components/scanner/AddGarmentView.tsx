@@ -24,6 +24,7 @@ import {
   validateGarmentFile,
   type ProcessedGarmentImage,
   type RemovalProgressInfo,
+  type RemovalQualityMode,
 } from '@/lib/image/pipeline';
 import { saveGarment } from '@/lib/storage/wardrobeRepo';
 import {
@@ -67,6 +68,9 @@ export function AddGarmentView() {
   const initialStep: AddStep =
     requestedStep === 'processing' || requestedStep === 'review' ? requestedStep : 'scan';
 
+  const qualityParam = searchParams.get('quality');
+  const requestedQuality: RemovalQualityMode | undefined =
+    qualityParam === 'fast' ? 'fast' : qualityParam === 'high' ? 'high' : undefined;
   const [step, setStep] = useState<AddStep>(initialStep);
   const [scanTab, setScanTab] = useState<'photo' | 'upload'>(
     searchParams.get('mode') === 'upload' ? 'upload' : 'photo'
@@ -521,7 +525,7 @@ export function AddGarmentView() {
   );
 
   const beginProcessingPipeline = useCallback(
-    async (blob: Blob, suggestedName?: string) => {
+    async (blob: Blob, suggestedName?: string, qualityOverride?: RemovalQualityMode) => {
       abortRef.current?.abort();
       taggingAbortRef.current?.abort();
       const sessionId = ++scanSessionIdRef.current;
@@ -545,6 +549,7 @@ export function AddGarmentView() {
       try {
         const result = await processGarmentWithBackgroundRemoval(blob, {
           signal: controller.signal,
+          qualityMode: qualityOverride ?? requestedQuality,
           onProgress: (info: RemovalProgressInfo) => {
             if (controller.signal.aborted || sessionId !== scanSessionIdRef.current) return;
             if (info.stage === 'download') {
@@ -586,7 +591,7 @@ export function AddGarmentView() {
         );
       }
     },
-    [allowVisionTagging, applyProcessedResult, runServerVisionTagging]
+    [allowVisionTagging, applyProcessedResult, requestedQuality, runServerVisionTagging]
   );
 
   const handleKeepOriginalFallback = async () => {
@@ -1033,6 +1038,26 @@ export function AddGarmentView() {
                   Original Photo (Opaque)
                 </span>
               )}
+              {(processed?.qualityReport?.qualityWarning ||
+                processed?.qualityModeUsed === 'fast') &&
+                sourceBlob && (
+                  <div className="mt-3 flex flex-col items-center gap-2 text-center">
+                    {processed?.qualityReport?.qualityWarning && (
+                      <p className="text-[11px] text-[#A1A1AA] max-w-xs">
+                        {processed.qualityReport.qualityWarning}
+                      </p>
+                    )}
+                    {processed?.qualityModeUsed === 'fast' && (
+                      <button
+                        type="button"
+                        onClick={() => void beginProcessingPipeline(sourceBlob, name, 'high')}
+                        className="min-h-[34px] px-3 rounded-full border border-white/[0.16] bg-white/[0.05] hover:bg-white/[0.1] text-[11px] text-[#FAFAFA] cursor-pointer"
+                      >
+                        Retry Higher Quality
+                      </button>
+                    )}
+                  </div>
+                )}
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
