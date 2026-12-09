@@ -245,7 +245,7 @@ function SwipeDeckInner({
     return (
       <section
         aria-label={`${categoryTitle} deck (empty)`}
-        className="relative w-full rounded-[22px] border border-white/[0.12] bg-[#0E0E10]/90 px-5 py-6 flex flex-col items-center justify-center min-h-[205px] sm:min-h-[225px]"
+        className="relative w-full rounded-[22px] border border-white/[0.14] glass-deck-card px-5 py-6 flex flex-col items-center justify-center min-h-[205px] sm:min-h-[225px]"
       >
         <div className="w-full flex items-center justify-between mb-auto">
           <span className="font-utility text-[#A1A1AA]">{label}</span>
@@ -285,17 +285,17 @@ function SwipeDeckInner({
           {announcement}
         </span>
 
-        {/* Fanned offset back cards (decorative, non-interactive, only shown when >1 item exists) */}
+        {/* Fanned offset smoked-glass stack cards (decorative, non-interactive) */}
         {items.length > 1 && (
           <div aria-hidden="true" className="pointer-events-none select-none">
-            <div className="absolute inset-x-0 top-3 bottom-3 rounded-[20px] border border-white/[0.08] bg-white/[0.025] -translate-x-1.5" />
+            <div className="absolute inset-x-1 top-2.5 bottom-2.5 rounded-[21px] border border-white/[0.14] glass-deck-back -translate-x-1.5 -rotate-[1.5deg] scale-[0.97] opacity-85" />
             {items.length > 2 && (
-              <div className="absolute inset-x-0 top-3 bottom-3 rounded-[20px] border border-white/[0.08] bg-white/[0.025] translate-x-1.5" />
+              <div className="absolute inset-x-1 top-2.5 bottom-2.5 rounded-[21px] border border-white/[0.14] glass-deck-back translate-x-1.5 rotate-[1.5deg] scale-[0.97] opacity-85" />
             )}
           </div>
         )}
 
-        {/* Active interactive card */}
+        {/* Active interactive smoked-glass card */}
         <motion.div
           style={{
             x: dragX,
@@ -309,19 +309,29 @@ function SwipeDeckInner({
           dragMomentum={false}
           onDragStart={handleDragStart}
           onDragEnd={handleDragEnd}
-          className={`relative z-10 mx-2.5 rounded-[22px] border transition-colors select-none overflow-hidden px-4 sm:px-5 pt-3.5 pb-3.5 flex flex-col justify-between min-h-[212px] sm:min-h-[236px] ${
+          className={`relative z-10 mx-2.5 rounded-[22px] border glass-deck-card transition-colors select-none overflow-hidden px-4 sm:px-5 pt-3.5 pb-3.5 flex flex-col justify-between min-h-[214px] sm:min-h-[238px] ${
             locked
-              ? 'border-[#E7E5E4]/45 bg-[#0E0E10]/95'
-              : 'border-white/[0.12] bg-[#0E0E10]/95 hover:border-white/[0.18]'
+              ? 'border-[#E7E5E4]/50 shadow-[inset_0_1px_0_rgba(255,255,255,0.32),0_0_0_1px_rgba(231,229,228,0.16),0_20px_42px_-18px_rgba(0,0,0,0.92)]'
+              : 'border-white/[0.15] hover:border-white/[0.24]'
           } ${canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
         >
+          {/* Subtle diagonal glass surface sheen + studio backlight behind garment */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[linear-gradient(128deg,rgba(255,255,255,0.11)_0%,transparent_28%,transparent_76%,rgba(255,255,255,0.04)_100%)]"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_52%,rgba(255,255,255,0.095),transparent_64%)]"
+          />
+
           {/* Top header row inside deck */}
           <div className="flex items-center justify-between gap-2 relative z-20">
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => setPickerOpen(true)}
-              className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 -ml-1 rounded-full bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[#E7E5E4] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 -ml-1 rounded-full glass-pill text-[#E7E5E4] hover:border-white/[0.24] transition-colors cursor-pointer"
               aria-label={`Choose ${category} from list`}
               title={`Choose ${category}`}
             >
@@ -335,10 +345,10 @@ function SwipeDeckInner({
               onClick={onToggleLock}
               aria-pressed={locked}
               aria-label={locked ? `Unlock ${category}` : `Lock ${category}`}
-              className={`inline-flex items-center gap-1.5 min-h-[36px] px-2.5 rounded-full border transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1.5 min-h-[36px] px-2.5 rounded-full border backdrop-blur-md transition-all cursor-pointer ${
                 locked
-                  ? 'border-[#E7E5E4]/45 bg-white/[0.1] text-[#FAFAFA]'
-                  : 'border-white/[0.08] bg-white/[0.03] text-[#A1A1AA] hover:text-[#FAFAFA] hover:bg-white/[0.08]'
+                  ? 'border-[#E7E5E4]/55 bg-white/[0.14] text-[#FAFAFA] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
+                  : 'glass-pill text-[#A1A1AA] hover:text-[#FAFAFA] hover:border-white/[0.24]'
               }`}
             >
               {locked ? (
@@ -353,7 +363,7 @@ function SwipeDeckInner({
           </div>
 
           {/* Center Garment Cutout */}
-          <div className="relative flex-1 flex items-center justify-center py-2">
+          <div className="relative flex-1 flex items-center justify-center py-1.5">
             {/* Subtle neighboring silhouettes peeking behind on wide cards */}
             {prevItem && (
               <img
@@ -362,7 +372,7 @@ function SwipeDeckInner({
                 aria-hidden="true"
                 draggable={false}
                 decoding="async"
-                className="hidden sm:block pointer-events-none absolute left-4 h-28 w-28 object-contain opacity-[0.14] scale-90 -translate-x-4"
+                className="hidden sm:block pointer-events-none absolute left-4 h-28 w-28 object-contain opacity-[0.16] scale-90 -translate-x-4"
               />
             )}
             {nextItem && (
@@ -372,7 +382,7 @@ function SwipeDeckInner({
                 aria-hidden="true"
                 draggable={false}
                 decoding="async"
-                className="hidden sm:block pointer-events-none absolute right-4 h-28 w-28 object-contain opacity-[0.14] scale-90 translate-x-4"
+                className="hidden sm:block pointer-events-none absolute right-4 h-28 w-28 object-contain opacity-[0.16] scale-90 translate-x-4"
               />
             )}
 
@@ -390,7 +400,7 @@ function SwipeDeckInner({
                   opacity: exitOpacity,
                   willChange: 'transform, opacity',
                 }}
-                className="pointer-events-none absolute z-10 h-[138px] sm:h-[158px] w-auto max-w-[230px] object-contain"
+                className="pointer-events-none absolute z-10 h-[144px] sm:h-[164px] w-auto max-w-[235px] object-contain"
               />
             )}
 
@@ -402,14 +412,14 @@ function SwipeDeckInner({
                 draggable={false}
                 decoding="async"
                 style={{ transform: 'translateZ(0)' }}
-                className="relative z-10 h-[138px] sm:h-[158px] w-auto max-w-[230px] object-contain pointer-events-none drop-shadow-[0_12px_20px_rgba(0,0,0,0.55)]"
+                className="relative z-10 h-[144px] sm:h-[164px] w-auto max-w-[235px] object-contain pointer-events-none drop-shadow-[0_14px_22px_rgba(0,0,0,0.68)]"
               />
             )}
           </div>
 
           {/* Bottom metadata row inside deck */}
           <div className="flex items-center justify-between gap-2 relative z-20">
-            <span className="text-xs text-[#A1A1AA] truncate max-w-[65%]">
+            <span className="text-xs text-[#E7E5E4]/85 truncate max-w-[65%]">
               {currentItem?.name ?? ''}
             </span>
             <span className="font-utility text-[11px] text-[#A1A1AA] shrink-0">{counterText}</span>

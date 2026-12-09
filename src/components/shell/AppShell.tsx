@@ -51,7 +51,7 @@ export function AppShell({ children, maxWidth = 'wide', hideChrome = false }: Ap
   return (
     <div className="min-h-dvh bg-[#050505] text-[#FAFAFA] flex flex-col">
       {/* Top Header: unified mobile brand bar + compact desktop navigation */}
-      <header className="sticky top-0 z-30 pt-safe bg-[#050505]/90 backdrop-blur-md border-b border-white/[0.06]">
+      <header className="sticky top-0 z-30 pt-safe bg-[#09090B]/75 backdrop-blur-xl border-b border-white/[0.1] shadow-[inset_0_-1px_0_rgba(255,255,255,0.04)]">
         <div
           className={`mx-auto w-full ${
             maxWidth === 'studio' ? 'max-w-[1040px]' : 'max-w-[1040px]'
@@ -74,10 +74,10 @@ export function AppShell({ children, maxWidth = 'wide', hideChrome = false }: Ap
                   key={href}
                   href={href}
                   aria-current={active ? 'page' : undefined}
-                  className={`px-3.5 py-2 rounded-full text-sm transition-colors min-h-[40px] inline-flex items-center ${
+                  className={`px-3.5 py-2 rounded-full text-sm transition-all min-h-[40px] inline-flex items-center ${
                     active
-                      ? 'bg-white/[0.09] text-[#FAFAFA] border border-white/[0.14]'
-                      : 'text-[#A1A1AA] hover:text-[#FAFAFA] hover:bg-white/[0.04] border border-transparent'
+                      ? 'bg-white/[0.11] text-[#FAFAFA] border border-white/[0.18] shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
+                      : 'text-[#A1A1AA] hover:text-[#FAFAFA] hover:bg-white/[0.05] border border-transparent'
                   }`}
                 >
                   {label}
@@ -116,7 +116,7 @@ export function AppShell({ children, maxWidth = 'wide', hideChrome = false }: Ap
       {/* Mobile Bottom Navigation (4 tabs only, hidden at md+ where top nav takes over) */}
       <nav
         aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-[#050505]/95 backdrop-blur-lg border-t border-white/[0.09] pb-safe"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 glass-nav-bar border-t border-white/[0.12] pb-safe"
       >
         <div className="grid grid-cols-4 h-16 max-w-md mx-auto px-2">
           {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
@@ -131,8 +131,10 @@ export function AppShell({ children, maxWidth = 'wide', hideChrome = false }: Ap
                 }`}
               >
                 <span
-                  className={`inline-flex items-center justify-center px-3 py-1 rounded-full transition-colors ${
-                    active ? 'bg-white/[0.1]' : 'bg-transparent'
+                  className={`inline-flex items-center justify-center px-3.5 py-1 rounded-full border transition-all ${
+                    active
+                      ? 'bg-white/[0.11] border-white/[0.18] shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]'
+                      : 'bg-transparent border-transparent'
                   }`}
                 >
                   <Icon className="h-5 w-5" strokeWidth={1.5} />

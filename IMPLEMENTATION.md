@@ -223,3 +223,24 @@
   - `npm test`: **PASS** (5 files, **26/26** tests including `tests/unit/mask-refinement.test.ts`)
   - `npm run build`: **PASS**
   - `npm run test:e2e`: **PASS** (**12/12** Playwright tests in `26.7s`, including `tests/e2e/phase4c1.spec.ts`)
+
+
+## Visual Upgrade — Showroom Mannequin Preview & Studio Frosted Glassmorphism
+
+- **1. Architectural Showroom Outfit Preview ([OutfitPreviewDialog.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/OutfitPreviewDialog.tsx)):**
+  - Upgraded to closely match the luxury monochrome mannequin showroom reference without introducing heavy 3D WebGL libraries (2.5D sculptural layering preserves fast startup & zero extra runtime weight).
+  - Features a full-height curved specular-rimmed architectural arch recess (seamless edge fade on `1440×900` desktop, crisp headroom above collar on `390×844` mobile), a dark brushed metallic circular plinth pedestal, and minimal leather showroom shoes.
+  - Dynamically analyzes transparent padding & collar V-dip ratios via `analyzeGarmentImage()` so the sculpted matte-gray neck stub nests inside each garment's collar, top shirt hems overlap trouser waistbands naturally with cast ambient occlusion, and trouser hems tuck cleanly over boots with subtle desktop 2.5D perspective tilt (`motion` springs, disabled under reduced motion) and zero viewport scrollbars (`h-dvh overflow-hidden`).
+  - Refined top/bottom floating frosted glass pill actions (`glass-pill` Bookmark / Refresh + matte ivory `Check`).
+
+- **2. Studio Premium Smoked-Glass Materials ([globals.css](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/app/globals.css), [SwipeDeck.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/SwipeDeck.tsx), [StudioView.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/studio/StudioView.tsx), [AppShell.tsx](file:///c:/Users/hashi/OneDrive/Documents/mywardrobe/src/components/shell/AppShell.tsx)):**
+  - Replaced flat matte card surfaces with layered optical smoked-glass surfaces (`.glass-deck-card`, `.glass-deck-back`, `.glass-pill`, `.glass-nav-bar`): translucent multi-stop dark glass gradients, inner top/edge specular rim catchlights, diagonal surface reflection streak, fanned angled frosted stack cards behind each deck, subtle radial studio backlight spotlighting garments, sculpted `Best Combo` ivory pill, frosted `Preview` / `Plan / Wear` buttons, and frosted bottom mobile / top desktop chrome.
+  - **Performance Guardrail Verified Under 4× CPU Throttling:** Profiling caught that placing live `backdrop-filter: blur(...)` on transforming `<motion.div>` card wrappers slowed swipe frames to `17.4–19.8 ms` (`5–6` dropped frames). Keeping `backdrop-filter` on stationary chrome/controls and using non-blurring optical translucent glass gradients + specular catchlights on moving `.glass-deck-card` layers restored smooth `~16.5 ms` frame pacing (`5/5` rapid swipes registered on both Demo and 60-item IDB wardrobes, `0` Object URL churn).
+
+- **Verification Results:**
+  - `npm run typecheck`: **PASS**
+  - `npm run lint`: **PASS**
+  - `npm test`: **PASS** (5 files, **26/26** tests)
+  - `npm run build`: **PASS** (10 App Router routes)
+  - `npm run test:e2e`: **PASS** (**12/12** Playwright tests in `28.1s`)
+  - Visually inspected rendered screenshots (`390×844` mobile & `1440×900` desktop) across `Studio` and `Outfit Preview` (`Blush Pink Oxford`, `Charcoal Checked Shirt`, `Beige Cargo Trousers`).
