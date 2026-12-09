@@ -42,7 +42,13 @@ export function ServiceWorkerRegister() {
     window.addEventListener('appinstalled', onAppInstalled);
 
     let refreshing = false;
+    let hadController = Boolean(navigator.serviceWorker.controller);
     const onControllerChange = () => {
+      // Do not reload on initial first-visit SW claim; only reload when upgrading an active SW.
+      if (!hadController) {
+        hadController = true;
+        return;
+      }
       if (refreshing) return;
       refreshing = true;
       window.__myWardrobeWaitingSW = null;
