@@ -3,6 +3,7 @@ const CACHE_VERSION = SW_URL.searchParams.get('v') || 'mw-v2';
 const CACHE_PREFIX = 'my-wardrobe-';
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${CACHE_VERSION}`;
 const ASSET_CACHE = `${CACHE_PREFIX}assets-${CACHE_VERSION}`;
+// Versioned model cache managed separately by ModelAssetLoader (never cleared on shell updates)
 const MODEL_CACHE = `${CACHE_PREFIX}models-1.7.0`;
 
 const CORE_ROUTES = [

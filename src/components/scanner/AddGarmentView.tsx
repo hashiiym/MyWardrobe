@@ -19,6 +19,7 @@ import {
 import { AppShell } from '@/components/shell/AppShell';
 import { useWardrobeSession } from '@/components/providers/WardrobeSessionProvider';
 import {
+  getCaptureMaxDimension,
   processGarmentWithBackgroundRemoval,
   processOriginalGarmentFallback,
   validateGarmentFile,
@@ -617,6 +618,11 @@ export function AddGarmentView() {
     abortRef.current?.abort();
     taggingAbortRef.current?.abort();
     setTaggingBusy(false);
+    setSourceBlob(null);
+    setSourcePreviewUrl(null);
+    setProcessed(null);
+    setProcessedPreviewUrl(null);
+    setProcessingError(null);
     setStep('scan');
   };
 
@@ -632,18 +638,31 @@ export function AddGarmentView() {
       return;
     }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const maxSide = getCaptureMaxDimension();
+    const longest = Math.max(video.videoWidth, video.videoHeight);
+    const scale = longest > maxSide ? maxSide / longest : 1;
+    const targetW = Math.max(1, Math.round(video.videoWidth * scale));
+    const targetH = Math.max(1, Math.round(video.videoHeight * scale));
 
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-    );
-    canvas.width = 0;
-    canvas.height = 0;
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    let blob: Blob | null = null;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(video, 0, 0, targetW, targetH);
+
+      blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.9)
+      );
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+
     stopCameraTracks();
     if (!blob) {
       showStatusBanner('Could not capture frame from camera.');
@@ -705,7 +724,13 @@ export function AddGarmentView() {
         pattern,
         vibe,
         notes,
+        imageHash: processed.imageHash,
       });
+      // Immediately release source photo, tagging preview, and object URLs from memory
+      setSourceBlob(null);
+      setSourcePreviewUrl(null);
+      setProcessed(null);
+      setProcessedPreviewUrl(null);
       showStatusBanner('Saved to Wardrobe.');
       router.push('/wardrobe');
     } catch (err) {

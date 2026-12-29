@@ -1,9 +1,25 @@
+import {
+  MODEL_CACHE_NAME,
+  MODEL_CACHE_PREFIX,
+  MODEL_PUBLIC_PATH,
+  ModelAssetLoader,
+  evictStaleModelCaches,
+  formatBackgroundRemovalError,
+  type ModelAssetStats,
+} from '@/lib/image/modelLoader';
+import { inspectImageDimensions } from '@/lib/storage/backup';
+import { detectImageSignature } from '@/lib/vision/schema';
 import type { Undertone } from '@/types/wardrobe';
+
+export { MODEL_CACHE_NAME, MODEL_CACHE_PREFIX, MODEL_PUBLIC_PATH };
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB default cap
 export const MAX_OUTPUT_DIMENSION = 768;
+export const MASTER_TARGET_MAX_BYTES = 120 * 1024; // 60-120 KB adaptive target
 export const THUMB_MAX_DIMENSION = 300;
+export const THUMB_TARGET_MAX_BYTES = 25 * 1024; // 8-25 KB adaptive target
 export const TAGGING_MAX_DIMENSION = 448;
+export const TAGGING_TARGET_MAX_BYTES = 60 * 1024; // 20-60 KB adaptive target
 
 export type RemovalModelVariant = 'isnet_quint8' | 'isnet_fp16';
 export type RemovalDevicePreference = 'gpu' | 'cpu';
@@ -16,6 +32,8 @@ export interface BackgroundRemovalTimings {
   inferenceAndInitMs: number;
   postProcessMs: number;
   totalMs: number;
+  workerUsed?: boolean;
+  assetStats?: ModelAssetStats;
 }
 
 export interface RemovalProgressInfo {
@@ -48,6 +66,7 @@ export interface ProcessedGarmentImage {
   colorName: string;
   undertone: Undertone;
   taggingBlob: Blob;
+  imageHash?: string;
   timings?: BackgroundRemovalTimings;
 }
 
@@ -64,19 +83,96 @@ export function validateGarmentFile(file: File, maxBytes: number = MAX_UPLOAD_BY
   }
 }
 
-function getPreScaleLimitForDevice(): number {
-  if (typeof navigator !== 'undefined') {
-    const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
-    if (typeof mem === 'number' && mem <= 2) {
-      return 896;
-    }
+function isLowMemoryDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
+  return typeof mem === 'number' && mem <= 2;
+}
+
+export function getCaptureMaxDimension(): number {
+  return isLowMemoryDevice() ? 1024 : 1200;
+}
+
+function getPreScaleLimit(qualityMode: RemovalQualityMode): number {
+  if (isLowMemoryDevice()) {
+    return qualityMode === 'high' ? 1024 : 896;
   }
-  return 1024;
+  return qualityMode === 'high' ? 1200 : 1024;
 }
 
 function releaseCanvas(canvas: HTMLCanvasElement): void {
   canvas.width = 0;
   canvas.height = 0;
+}
+
+function readJpegExifOrientation(bytes: Uint8Array): number {
+  if (bytes.length < 12 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return 1;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 2;
+
+  while (offset + 4 < bytes.length) {
+    if (bytes[offset] !== 0xff) break;
+    const marker = bytes[offset + 1]!;
+    if (marker === 0xda || marker === 0xd9) break;
+    const segLen = view.getUint16(offset + 2, false);
+    if (segLen < 2 || offset + 2 + segLen > bytes.length) break;
+
+    if (marker === 0xe1 && offset + 10 <= bytes.length) {
+      // Check Exif\0\0 header
+      if (
+        bytes[offset + 4] === 0x45 &&
+        bytes[offset + 5] === 0x78 &&
+        bytes[offset + 6] === 0x69 &&
+        bytes[offset + 7] === 0x66 &&
+        bytes[offset + 8] === 0x00 &&
+        bytes[offset + 9] === 0x00
+      ) {
+        const tiffStart = offset + 10;
+        if (tiffStart + 8 > bytes.length) break;
+        const littleEndian =
+          bytes[tiffStart] === 0x49 && bytes[tiffStart + 1] === 0x49;
+        const firstIfdOffset = view.getUint32(tiffStart + 4, littleEndian);
+        const ifdStart = tiffStart + firstIfdOffset;
+        if (ifdStart + 2 > bytes.length) break;
+        const entries = view.getUint16(ifdStart, littleEndian);
+        for (let i = 0; i < entries; i += 1) {
+          const entryOffset = ifdStart + 2 + i * 12;
+          if (entryOffset + 12 > bytes.length) break;
+          const tag = view.getUint16(entryOffset, littleEndian);
+          if (tag === 0x0112) {
+            return view.getUint16(entryOffset + 8, littleEndian);
+          }
+        }
+      }
+      break;
+    }
+    offset += 2 + segLen;
+  }
+
+  return 1;
+}
+
+async function readOrientedDimensions(
+  blob: Blob
+): Promise<{ width: number; height: number } | null> {
+  try {
+    const headerSlice = blob.slice(0, 65_536);
+    const bytes = new Uint8Array(await headerSlice.arrayBuffer());
+    const mime = detectImageSignature(bytes);
+    if (!mime) return null;
+    const dims = inspectImageDimensions(bytes, mime);
+    if (!dims) return null;
+
+    if (mime === 'image/jpeg') {
+      const orientation = readJpegExifOrientation(bytes);
+      if (orientation >= 5 && orientation <= 8) {
+        return { width: dims.height, height: dims.width };
+      }
+    }
+    return dims;
+  } catch {
+    return null;
+  }
 }
 
 async function decodeImageToCanvas(
@@ -89,9 +185,30 @@ async function decodeImageToCanvas(
   let cleanupBitmap: (() => void) | null = null;
 
   if (typeof createImageBitmap === 'function') {
-    const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
-      createImageBitmap(blob)
-    );
+    const orientedDims = await readOrientedDimensions(blob);
+    let bitmap: ImageBitmap | null = null;
+
+    if (orientedDims) {
+      const longest = Math.max(orientedDims.width, orientedDims.height);
+      if (longest > maxSide) {
+        const scale = maxSide / longest;
+        const targetW = Math.max(1, Math.round(orientedDims.width * scale));
+        const targetH = Math.max(1, Math.round(orientedDims.height * scale));
+        bitmap = await createImageBitmap(blob, {
+          imageOrientation: 'from-image',
+          resizeWidth: targetW,
+          resizeHeight: targetH,
+          resizeQuality: 'high',
+        }).catch(() => null);
+      }
+    }
+
+    if (!bitmap) {
+      bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() =>
+        createImageBitmap(blob)
+      );
+    }
+
     width = bitmap.width;
     height = bitmap.height;
     drawable = bitmap;
@@ -127,6 +244,8 @@ async function decodeImageToCanvas(
     canvas.height = outH;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('Canvas 2D context is unavailable.');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(drawable, 0, 0, outW, outH);
     return { canvas, width: outW, height: outH };
   } finally {
@@ -263,10 +382,8 @@ export function extractDominantColorFromImageData(
       const maxC = Math.max(r, g, b);
       const minC = Math.min(r, g, b);
       const chroma = maxC - minC;
-      // Weight colorful garment fibers slightly higher than deep shadow creases
       const weight = 1 + (chroma / 255) * 1.4;
 
-      // 4-bit per channel quantization (4096 bins)
       const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
       const entry = buckets.get(key);
       if (entry) {
@@ -310,32 +427,190 @@ function extractDominantColor(
   return extractDominantColorFromImageData(data, width, height, alphaOnly);
 }
 
-async function createTaggingCompositeBlob(sourceCanvas: HTMLCanvasElement): Promise<Blob> {
-  const longest = Math.max(sourceCanvas.width, sourceCanvas.height);
-  const scale = longest > TAGGING_MAX_DIMENSION ? TAGGING_MAX_DIMENSION / longest : 1;
-  const w = Math.max(1, Math.round(sourceCanvas.width * scale));
-  const h = Math.max(1, Math.round(sourceCanvas.height * scale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable.');
-
-    ctx.fillStyle = '#141416';
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(sourceCanvas, 0, 0, w, h);
-    return await canvasToBlob(canvas, 'image/jpeg', 0.86);
-  } finally {
-    releaseCanvas(canvas);
+async function encodeScaledCanvasAdaptive(
+  sourceCanvas: HTMLCanvasElement,
+  options: {
+    maxSide: number;
+    preferredMime: 'image/webp' | 'image/jpeg';
+    fallbackMime?: 'image/png';
+    backgroundFill?: string;
+    targetMaxBytes: number;
+    qualitySteps: readonly number[];
+    minDimensionFloor: number;
   }
+): Promise<{ blob: Blob; width: number; height: number }> {
+  const srcLongest = Math.max(sourceCanvas.width, sourceCanvas.height);
+  const initialScale = srcLongest > options.maxSide ? options.maxSide / srcLongest : 1;
+  const initW = Math.max(1, Math.round(sourceCanvas.width * initialScale));
+  const initH = Math.max(1, Math.round(sourceCanvas.height * initialScale));
+
+  const tryEncodeCanvas = async (
+    canvas: HTMLCanvasElement,
+    w: number,
+    h: number,
+    qualitySteps: readonly number[]
+  ): Promise<{ best: { blob: Blob; width: number; height: number }; metTarget: boolean }> => {
+    let best: { blob: Blob; width: number; height: number } | null = null;
+    let preferredSupported = true;
+
+    for (const q of qualitySteps) {
+      try {
+        const blob = await canvasToBlob(canvas, options.preferredMime, q);
+        if (blob.type === options.preferredMime && blob.size > 0) {
+          if (!best || blob.size < best.blob.size) {
+            best = { blob, width: w, height: h };
+          }
+          if (blob.size <= options.targetMaxBytes) {
+            return { best: { blob, width: w, height: h }, metTarget: true };
+          }
+        } else {
+          preferredSupported = false;
+          break;
+        }
+      } catch {
+        preferredSupported = false;
+        break;
+      }
+    }
+
+    if (!preferredSupported && options.fallbackMime) {
+      const fallback = await canvasToBlob(canvas, options.fallbackMime);
+      if (!best || fallback.size < best.blob.size) {
+        best = { blob: fallback, width: w, height: h };
+      }
+      return {
+        best,
+        metTarget: fallback.size <= options.targetMaxBytes,
+      };
+    }
+
+    if (!best) {
+      throw new Error('Failed to encode processed garment image.');
+    }
+
+    return {
+      best,
+      metTarget: best.blob.size <= options.targetMaxBytes,
+    };
+  };
+
+  const renderResized = (w: number, h: number): HTMLCanvasElement => {
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      releaseCanvas(c);
+      throw new Error('Canvas unavailable.');
+    }
+    if (options.backgroundFill) {
+      ctx.fillStyle = options.backgroundFill;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sourceCanvas, 0, 0, w, h);
+    return c;
+  };
+
+  let overallBest: { blob: Blob; width: number; height: number };
+
+  const baseCanvas =
+    !options.backgroundFill && initW === sourceCanvas.width && initH === sourceCanvas.height
+      ? null
+      : renderResized(initW, initH);
+  try {
+    const target = baseCanvas ?? sourceCanvas;
+    const firstPass = await tryEncodeCanvas(target, initW, initH, options.qualitySteps);
+    overallBest = firstPass.best;
+    if (firstPass.metTarget) {
+      return overallBest;
+    }
+  } finally {
+    if (baseCanvas) releaseCanvas(baseCanvas);
+  }
+
+  // Only scale dimensions down conservatively if quality steps still exceed byte target
+  const currentLongest = Math.max(initW, initH);
+  const scaleCandidates: number[] = [];
+  if (currentLongest > options.minDimensionFloor) {
+    const step1 = Math.max(options.minDimensionFloor, Math.round(currentLongest * 0.84));
+    if (step1 < currentLongest) scaleCandidates.push(step1);
+    if (step1 > options.minDimensionFloor) {
+      scaleCandidates.push(options.minDimensionFloor);
+    }
+  }
+
+  for (const maxDim of scaleCandidates) {
+    const s = maxDim / srcLongest;
+    const w = Math.max(1, Math.round(sourceCanvas.width * s));
+    const h = Math.max(1, Math.round(sourceCanvas.height * s));
+    const downCanvas = renderResized(w, h);
+    try {
+      const midQuality =
+        options.qualitySteps[Math.min(1, options.qualitySteps.length - 1)] ?? 0.74;
+      const lowQuality = options.qualitySteps[options.qualitySteps.length - 1] ?? 0.64;
+      const nextPass = await tryEncodeCanvas(
+        downCanvas,
+        w,
+        h,
+        midQuality === lowQuality ? [midQuality] : [midQuality, lowQuality]
+      );
+      if (nextPass.best.blob.size < overallBest.blob.size) {
+        overallBest = nextPass.best;
+      }
+      if (nextPass.metTarget) {
+        return overallBest;
+      }
+    } finally {
+      releaseCanvas(downCanvas);
+    }
+  }
+
+  return overallBest;
+}
+
+async function createTaggingCompositeBlob(sourceCanvas: HTMLCanvasElement): Promise<Blob> {
+  const res = await encodeScaledCanvasAdaptive(sourceCanvas, {
+    maxSide: TAGGING_MAX_DIMENSION,
+    preferredMime: 'image/jpeg',
+    backgroundFill: '#141416',
+    targetMaxBytes: TAGGING_TARGET_MAX_BYTES,
+    qualitySteps: [0.84, 0.74, 0.64],
+    minDimensionFloor: 320,
+  });
+  return res.blob;
+}
+
+async function encodeMasterImageAdaptive(
+  sourceCanvas: HTMLCanvasElement
+): Promise<{ blob: Blob; width: number; height: number }> {
+  return encodeScaledCanvasAdaptive(sourceCanvas, {
+    maxSide: MAX_OUTPUT_DIMENSION,
+    preferredMime: 'image/webp',
+    fallbackMime: 'image/png',
+    targetMaxBytes: MASTER_TARGET_MAX_BYTES,
+    qualitySteps: [0.88, 0.8, 0.72, 0.64],
+    minDimensionFloor: 512,
+  });
+}
+
+async function encodeThumbnailImageAdaptive(sourceCanvas: HTMLCanvasElement): Promise<Blob> {
+  const res = await encodeScaledCanvasAdaptive(sourceCanvas, {
+    maxSide: THUMB_MAX_DIMENSION,
+    preferredMime: 'image/webp',
+    fallbackMime: 'image/png',
+    targetMaxBytes: THUMB_TARGET_MAX_BYTES,
+    qualitySteps: [0.82, 0.72, 0.6],
+    minDimensionFloor: 220,
+  });
+  return res.blob;
 }
 
 function getDefaultQualityMode(): RemovalQualityMode {
   if (typeof navigator !== 'undefined') {
     const mem = (navigator as unknown as { deviceMemory?: number }).deviceMemory;
-    if (typeof mem === 'number' && mem <= 2) {
+    if (typeof mem === 'number' && mem <= 1) {
       return 'fast';
     }
   }
@@ -393,7 +668,6 @@ export function refineAlphaMask(
     };
   }
 
-  // Pass 1: Smooth low-alpha background haze suppression (preserves antialiased edges 20..255)
   let lowAlphaBeforeCount = 0;
   const fgBinary = new Uint8Array(total);
   for (let i = 0; i < total; i += 1) {
@@ -403,7 +677,6 @@ export function refineAlphaMask(
     if (a <= 18) {
       data[aIdx] = 0;
     } else if (a < 34) {
-      // Smooth ramp from 0..34 instead of hard binary cut
       const t = (a - 18) / 16;
       const nextA = Math.round(t * 34);
       data[aIdx] = nextA;
@@ -413,21 +686,23 @@ export function refineAlphaMask(
     }
   }
 
-  // Pass 2: Connected-component filtering (keep main garment + substantial or nearby details)
   interface ComponentInfo {
     pixels: number[];
     minX: number;
     minY: number;
     maxX: number;
     maxY: number;
+    alphaSum: number;
   }
 
   const visited = new Uint8Array(total);
+  const compIdAt = new Int32Array(total).fill(-1);
   const components: ComponentInfo[] = [];
   const stack: number[] = [];
 
   for (let i = 0; i < total; i += 1) {
     if (fgBinary[i] === 0 || visited[i] === 1) continue;
+    const compIdx = components.length;
     visited[i] = 1;
     stack.push(i);
     const pixels: number[] = [];
@@ -435,10 +710,13 @@ export function refineAlphaMask(
     let minY = height;
     let maxX = -1;
     let maxY = -1;
+    let alphaSum = 0;
 
     while (stack.length > 0) {
       const idx = stack.pop()!;
       pixels.push(idx);
+      compIdAt[idx] = compIdx;
+      alphaSum += data[idx * 4 + 3] ?? 0;
       const x = idx % width;
       const y = (idx - x) / width;
       if (x < minX) minX = x;
@@ -461,33 +739,62 @@ export function refineAlphaMask(
         }
       }
     }
-    components.push({ pixels, minX, minY, maxX, maxY });
+    components.push({ pixels, minX, minY, maxX, maxY, alphaSum });
   }
 
-  components.sort((a, b) => b.pixels.length - a.pixels.length);
-  const primary = components[0];
+  const ranked = components.map((comp, origIdx) => ({ comp, origIdx }));
+  ranked.sort((a, b) => b.comp.pixels.length - a.comp.pixels.length);
+  const primaryEntry = ranked[0];
   let removedSpecklePixels = 0;
   let keptComponents = 0;
   let smallFragmentCount = 0;
 
-  if (primary) {
+  if (primaryEntry) {
+    const primary = primaryEntry.comp;
+    const primaryOrigIdx = primaryEntry.origIdx;
     const primarySize = primary.pixels.length;
-    const substantialThreshold = Math.max(48, Math.round(primarySize * 0.035));
-    const detailProx = Math.max(12, Math.round(Math.max(width, height) * 0.025));
+    const substantialThreshold = Math.max(80, Math.round(primarySize * 0.04));
+    const tightDetailRadius = Math.max(4, Math.min(8, Math.round(Math.max(width, height) * 0.007)));
 
-    for (let c = 0; c < components.length; c += 1) {
-      const comp = components[c]!;
+    const isAdjacentToPrimary = (comp: ComponentInfo): boolean => {
+      if (
+        comp.maxX < primary.minX - tightDetailRadius ||
+        comp.minX > primary.maxX + tightDetailRadius ||
+        comp.maxY < primary.minY - tightDetailRadius ||
+        comp.minY > primary.maxY + tightDetailRadius
+      ) {
+        return false;
+      }
+      const stride = Math.max(1, Math.floor(comp.pixels.length / 40));
+      for (let k = 0; k < comp.pixels.length; k += stride) {
+        const pIdx = comp.pixels[k]!;
+        const px = pIdx % width;
+        const py = (pIdx - px) / width;
+        const x0 = Math.max(0, px - tightDetailRadius);
+        const x1 = Math.min(width - 1, px + tightDetailRadius);
+        const y0 = Math.max(0, py - tightDetailRadius);
+        const y1 = Math.min(height - 1, py + tightDetailRadius);
+        for (let ny = y0; ny <= y1; ny += 1) {
+          for (let nx = x0; nx <= x1; nx += 1) {
+            const nIdx = ny * width + nx;
+            if (compIdAt[nIdx] === primaryOrigIdx && (data[nIdx * 4 + 3] ?? 0) >= 160) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    for (let c = 0; c < ranked.length; c += 1) {
+      const comp = ranked[c]!.comp;
       const size = comp.pixels.length;
-      const nearPrimary =
-        comp.maxX >= primary.minX - detailProx &&
-        comp.minX <= primary.maxX + detailProx &&
-        comp.maxY >= primary.minY - detailProx &&
-        comp.minY <= primary.maxY + detailProx;
+      const meanAlpha = comp.alphaSum / Math.max(1, size);
 
       const keep =
         c === 0 ||
-        size >= substantialThreshold ||
-        (nearPrimary && size >= 12);
+        (size >= substantialThreshold && meanAlpha >= 140) ||
+        (meanAlpha >= 165 && size >= 12 && isAdjacentToPrimary(comp));
 
       if (keep) {
         keptComponents += 1;
@@ -505,39 +812,39 @@ export function refineAlphaMask(
     }
   }
 
-  // Pass 3: Conservative pinhole healing for tiny 1px fabric gaps surrounded by >=7 opaque neighbors
   let filledPinholePixels = 0;
-  const pinholeEdits: Array<{ idx: number; alpha: number }> = [];
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      const idx = y * width + x;
-      const a = data[idx * 4 + 3] ?? 0;
-      if (a >= 160) continue;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const pinholeEdits: Array<{ idx: number; alpha: number }> = [];
+    for (let y = 1; y < height - 1; y += 1) {
+      for (let x = 1; x < width - 1; x += 1) {
+        const idx = y * width + x;
+        const a = data[idx * 4 + 3] ?? 0;
+        if (a >= 160) continue;
 
-      let solidNeighbors = 0;
-      let alphaSum = 0;
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dx = -1; dx <= 1; dx += 1) {
-          if (dx === 0 && dy === 0) continue;
-          const na = data[((y + dy) * width + (x + dx)) * 4 + 3] ?? 0;
-          if (na >= 180) {
-            solidNeighbors += 1;
-            alphaSum += na;
+        let solidNeighbors = 0;
+        let alphaSum = 0;
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            if (dx === 0 && dy === 0) continue;
+            const na = data[((y + dy) * width + (x + dx)) * 4 + 3] ?? 0;
+            if (na >= 180) {
+              solidNeighbors += 1;
+              alphaSum += na;
+            }
           }
         }
-      }
 
-      if (solidNeighbors >= 7) {
-        pinholeEdits.push({ idx, alpha: Math.round(alphaSum / solidNeighbors) });
+        if (solidNeighbors >= 6 + pass) {
+          pinholeEdits.push({ idx, alpha: Math.round(alphaSum / solidNeighbors) });
+        }
       }
     }
-  }
-  for (const edit of pinholeEdits) {
-    data[edit.idx * 4 + 3] = edit.alpha;
-    filledPinholePixels += 1;
+    for (const edit of pinholeEdits) {
+      data[edit.idx * 4 + 3] = edit.alpha;
+      filledPinholePixels += 1;
+    }
   }
 
-  // Measure final refined mask health
   let foregroundPixels = 0;
   let lowAlphaAfter = 0;
   let borderPixels = 0;
@@ -561,11 +868,16 @@ export function refineAlphaMask(
 
   let qualityWarning: string | null = null;
   if (foregroundCoverage < 0.04) {
-    qualityWarning = 'Too little garment foreground remained. Retry with Higher Quality or Keep Original Photo.';
+    qualityWarning =
+      'Too little garment foreground remained. Retry with Higher Quality or Keep Original Photo.';
   } else if (foregroundCoverage > 0.94) {
     qualityWarning = 'Background could not be separated cleanly. Retry or Keep Original Photo.';
-  } else if (smallFragmentCount > 14 || (lowAlphaBeforeCount / total > 0.08 && removedSpecklePixels / total > 0.03)) {
-    qualityWarning = 'Residual background noise was cleaned up; verify edges or retry with Higher Quality.';
+  } else if (
+    smallFragmentCount > 14 ||
+    (lowAlphaBeforeCount / total > 0.08 && removedSpecklePixels / total > 0.03)
+  ) {
+    qualityWarning =
+      'Residual background noise was cleaned up; verify edges or retry with Higher Quality.';
   } else if (borderContactRatio > 0.45 && keptComponents > 4) {
     qualityWarning = 'Background residue may remain near frame edges.';
   }
@@ -582,52 +894,54 @@ export function refineAlphaMask(
   };
 }
 
-/**
- * Refines alpha mask, removes speckles, trims transparent borders with modest padding, and downscales <= 768px.
- */
-async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
+function buildRefinedCanvasFromRgba(
+  rgbaBytes: Uint8ClampedArray,
+  width: number,
+  height: number
+): {
   canvas: HTMLCanvasElement;
   width: number;
   height: number;
   hasAlphaTransparency: boolean;
   qualityReport: MaskQualityReport;
-}> {
-  const { canvas, width, height } = await decodeImageToCanvas(segmentedBlob, 1400);
-  try {
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    if (!ctx) throw new Error('Canvas unavailable.');
+} {
+  const qualityReport = refineAlphaMask(rgbaBytes, width, height);
 
-    const imageData = ctx.getImageData(0, 0, width, height);
-    const data = imageData.data;
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  let transparentPixels = 0;
 
-    const qualityReport = refineAlphaMask(data, width, height);
-    ctx.putImageData(imageData, 0, 0);
-
-    let minX = width;
-    let minY = height;
-    let maxX = -1;
-    let maxY = -1;
-    let transparentPixels = 0;
-
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const a = data[(y * width + x) * 4 + 3] ?? 0;
-        if (a <= 22) {
-          transparentPixels += 1;
-        } else {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-        }
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const a = rgbaBytes[(y * width + x) * 4 + 3] ?? 0;
+      if (a <= 22) {
+        transparentPixels += 1;
+      } else {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
       }
     }
+  }
 
-    if (maxX < minX || maxY < minY) {
-      throw new Error(
-        'Background removal removed the entire subject. Please retry or keep original.'
-      );
-    }
+  if (maxX < minX || maxY < minY) {
+    throw new Error(
+      'Background removal removed the entire subject. Please retry or keep original.'
+    );
+  }
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = width;
+  srcCanvas.height = height;
+  try {
+    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    if (!srcCtx) throw new Error('Canvas unavailable.');
+    const safeBytes = new Uint8ClampedArray(rgbaBytes.length);
+    safeBytes.set(rgbaBytes);
+    srcCtx.putImageData(new ImageData(safeBytes, width, height), 0, 0);
 
     const cropW = maxX - minX + 1;
     const cropH = maxY - minY + 1;
@@ -644,10 +958,15 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
     outCanvas.width = outW;
     outCanvas.height = outH;
     const outCtx = outCanvas.getContext('2d', { willReadFrequently: true });
-    if (!outCtx) throw new Error('Canvas unavailable.');
+    if (!outCtx) {
+      releaseCanvas(outCanvas);
+      throw new Error('Canvas unavailable.');
+    }
 
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = 'high';
     outCtx.drawImage(
-      canvas,
+      srcCanvas,
       minX,
       minY,
       cropW,
@@ -666,111 +985,37 @@ async function trimAndNormalizeCutout(segmentedBlob: Blob): Promise<{
       qualityReport,
     };
   } finally {
-    releaseCanvas(canvas);
+    releaseCanvas(srcCanvas);
   }
 }
 
 const DEFAULT_REMOVAL_TIMEOUT_MS = 90_000;
-const MODEL_PUBLIC_PATH = 'https://staticimgly.com/@imgly/background-removal-data/1.7.0/dist/';
-const MODEL_CACHE_NAME = 'my-wardrobe-models-1.7.0';
 
-let activeProgressCallback: ((info: RemovalProgressInfo) => void) | null = null;
-const preloadPromises = new Map<string, Promise<void>>();
 let queueTail: Promise<void> = Promise.resolve();
+let segWorker: Worker | null = null;
+let segJobCounter = 0;
 
-async function withModelCacheFetch<T>(fn: () => Promise<T>): Promise<T> {
-  if (
-    typeof window === 'undefined' ||
-    typeof window.fetch !== 'function' ||
-    typeof caches === 'undefined'
-  ) {
-    return fn();
+function terminateWorker(): void {
+  if (segWorker) {
+    segWorker.terminate();
+    segWorker = null;
   }
+}
 
-  const originalFetch = window.fetch.bind(window);
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const urlStr =
-      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-
-    if (
-      !urlStr.startsWith('https://staticimgly.com/@imgly/background-removal-data/') ||
-      (init?.method && init.method.toUpperCase() !== 'GET')
-    ) {
-      return originalFetch(input, init);
-    }
-
+function getOrCreateWorker(): Worker | null {
+  if (typeof window === 'undefined' || typeof Worker === 'undefined') {
+    return null;
+  }
+  if (!segWorker) {
     try {
-      const cache = await caches.open(MODEL_CACHE_NAME);
-      const cached = await cache.match(urlStr);
-      if (cached) {
-        return cached;
-      }
-      const response = await originalFetch(input, init);
-      if (response && response.ok) {
-        cache.put(urlStr, response.clone()).catch(() => {});
-      }
-      return response;
-    } catch (err) {
-      // Fall back to direct fetch if Cache API fails, but rethrow network aborts/failures
-      if (err instanceof TypeError || (err instanceof DOMException && err.name === 'AbortError')) {
-        throw err;
-      }
-      return originalFetch(input, init);
+      segWorker = new Worker(new URL('./segmentation.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+    } catch {
+      return null;
     }
-  };
-
-  try {
-    return await fn();
-  } finally {
-    window.fetch = originalFetch;
   }
-}
-
-function dispatchRemovalProgress(key: string, current: number, total: number): void {
-  if (!activeProgressCallback) return;
-  const stage: RemovalProgressInfo['stage'] = key.startsWith('fetch:')
-    ? 'download'
-    : key.startsWith('compute:encode')
-      ? 'finalize'
-      : key.startsWith('compute:')
-        ? 'segment'
-        : 'prepare';
-  activeProgressCallback({ stage, key, current, total });
-}
-
-function buildRemovalConfig(model: RemovalModelVariant, device: RemovalDevicePreference) {
-  return {
-    publicPath: MODEL_PUBLIC_PATH,
-    model,
-    device,
-    output: { format: 'image/png' as const, quality: 0.92 },
-    progress: dispatchRemovalProgress,
-  };
-}
-
-/**
- * Deduplicates model/WASM preloading and warms the memoized ONNX session inside @imgly/background-removal.
- */
-export function preloadBackgroundRemoval(options?: {
-  model?: RemovalModelVariant;
-  device?: RemovalDevicePreference;
-}): Promise<void> {
-  const model = options?.model ?? 'isnet_fp16';
-  const device = options?.device ?? 'cpu';
-  const key = `${model}:${device}`;
-  const existing = preloadPromises.get(key);
-  if (existing) return existing;
-
-  const promise = (async () => {
-    const { preload } = await import('@imgly/background-removal');
-    await withModelCacheFetch(() => preload(buildRemovalConfig(model, device)));
-  })().catch((err) => {
-    preloadPromises.delete(key);
-    throw err;
-  });
-
-  preloadPromises.set(key, promise);
-  return promise;
+  return segWorker;
 }
 
 function runSerialized<T>(task: () => Promise<T>): Promise<T> {
@@ -782,90 +1027,306 @@ function runSerialized<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function withTimeout<T>(
-  promise: Promise<T>,
+type WorkerOutMsg =
+  | {
+      type: 'progress';
+      id: number;
+      stage: RemovalProgressInfo['stage'];
+      key: string;
+      current: number;
+      total: number;
+    }
+  | {
+      type: 'preloaded';
+      id: number;
+      stats: ModelAssetStats;
+    }
+  | {
+      type: 'result';
+      id: number;
+      rgbaBuffer: ArrayBuffer;
+      width: number;
+      height: number;
+      stats: ModelAssetStats;
+    }
+  | {
+      type: 'error';
+      id: number;
+      message: string;
+      rawMessage: string;
+    };
+
+async function runWorkerPreload(
+  model: RemovalModelVariant,
+  device: RemovalDevicePreference
+): Promise<void> {
+  const worker = getOrCreateWorker();
+  if (!worker) {
+    throw new Error('WORKER_UNAVAILABLE');
+  }
+
+  const jobId = ++segJobCounter;
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+    };
+    const onMessage = (ev: MessageEvent<WorkerOutMsg>) => {
+      const msg = ev.data;
+      if (!msg || msg.id !== jobId) return;
+      if (msg.type === 'preloaded') {
+        cleanup();
+        resolve();
+      } else if (msg.type === 'error') {
+        cleanup();
+        terminateWorker();
+        reject(new Error(msg.message));
+      }
+    };
+    const onError = () => {
+      cleanup();
+      terminateWorker();
+      reject(new Error('WORKER_FAILED'));
+    };
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    worker.postMessage({ type: 'preload', id: jobId, model, device });
+  });
+}
+
+async function runWorkerSegmentation(
+  rgbaBuffer: ArrayBuffer,
+  width: number,
+  height: number,
+  model: RemovalModelVariant,
+  device: RemovalDevicePreference,
   timeoutMs: number,
-  signal?: AbortSignal
-): Promise<T> {
+  signal?: AbortSignal,
+  onProgress?: (info: RemovalProgressInfo) => void
+): Promise<{ rgbaBuffer: ArrayBuffer; stats: ModelAssetStats }> {
+  const worker = getOrCreateWorker();
+  if (!worker) {
+    throw new Error('WORKER_UNAVAILABLE');
+  }
+
   if (signal?.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
   }
 
-  return new Promise<T>((resolve, reject) => {
+  const jobId = ++segJobCounter;
+
+  return new Promise<{ rgbaBuffer: ArrayBuffer; stats: ModelAssetStats }>((resolve, reject) => {
     let settled = false;
-    const timer = setTimeout(() => {
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+    };
+
+    const failAndTerminate = (err: Error) => {
       if (settled) return;
       settled = true;
-      reject(new Error('Background removal timed out. Tap Retry Removal or Keep Original Photo.'));
-    }, timeoutMs);
+      cleanup();
+      // Terminate worker immediately so ONNX/WASM execution stops and poisoned @imgly memoize clears
+      terminateWorker();
+      reject(err);
+    };
 
     const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new DOMException('Cancelled', 'AbortError'));
+      failAndTerminate(new DOMException('Cancelled', 'AbortError'));
+    };
+
+    const timer = setTimeout(() => {
+      failAndTerminate(
+        new Error(
+          'Background removal timed out on a slow connection or device. Tap Retry Removal or Keep Original Photo.'
+        )
+      );
+    }, timeoutMs);
+
+    const onMessage = (ev: MessageEvent<WorkerOutMsg>) => {
+      const msg = ev.data;
+      if (!msg || msg.id !== jobId || settled) return;
+
+      if (msg.type === 'progress') {
+        onProgress?.({
+          stage: msg.stage,
+          key: msg.key,
+          current: msg.current,
+          total: msg.total,
+        });
+        return;
+      }
+
+      if (msg.type === 'result') {
+        settled = true;
+        cleanup();
+        resolve({ rgbaBuffer: msg.rgbaBuffer, stats: msg.stats });
+        return;
+      }
+
+      if (msg.type === 'error') {
+        failAndTerminate(new Error(msg.message));
+      }
+    };
+
+    const onError = () => {
+      failAndTerminate(new Error('WORKER_FAILED'));
     };
 
     signal?.addEventListener('abort', onAbort, { once: true });
-
-    promise.then(
-      (value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        reject(err);
-      }
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    worker.postMessage(
+      { type: 'segment', id: jobId, rgbaBuffer, width, height, model, device },
+      [rgbaBuffer]
     );
   });
 }
 
-async function encodePreferredStorageBlob(
-  canvas: HTMLCanvasElement,
-  quality = 0.86
-): Promise<Blob> {
-  try {
-    const webp = await canvasToBlob(canvas, 'image/webp', quality);
-    if (webp.type === 'image/webp' && webp.size > 0) {
-      return webp;
-    }
-  } catch {
-    // Fallback to PNG below when WebP canvas encoding is unsupported
+let fallbackLoader: ModelAssetLoader | null = null;
+let fallbackInferenceBusy = false;
+
+async function runFallbackSegmentation(
+  rgbaCopy: Uint8ClampedArray,
+  width: number,
+  height: number,
+  model: RemovalModelVariant,
+  device: RemovalDevicePreference,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  onProgress?: (info: RemovalProgressInfo) => void
+): Promise<{ rgbaBuffer: ArrayBuffer; stats: ModelAssetStats }> {
+  if (fallbackInferenceBusy) {
+    throw new Error(
+      'Previous segmentation task is still shutting down cleanly. Please wait a moment and tap Retry Removal.'
+    );
   }
-  return await canvasToBlob(canvas, 'image/png');
+  if (!fallbackLoader) {
+    fallbackLoader = new ModelAssetLoader({ publicPath: MODEL_PUBLIC_PATH });
+  }
+  const loader = fallbackLoader;
+  await evictStaleModelCaches();
+
+  const abortController = new AbortController();
+  const onExternalAbort = () => abortController.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+  const originalFetch = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
+  if (originalFetch) {
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const sig = abortController.signal;
+      const nextInit: RequestInit | undefined =
+        sig && !init?.signal ? { ...init, signal: sig } : init;
+      return loader.fetchAssetResponse(input, nextInit);
+    };
+  }
+
+  fallbackInferenceBusy = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await loader.ensureManifest(abortController.signal);
+    const { removeBackground } = await import('@imgly/background-removal');
+    const rawBlob = new Blob([rgbaCopy.buffer as ArrayBuffer], {
+      type: `image/x-rgba8;width=${width};height=${height}`,
+    });
+
+    const jobPromise = removeBackground(rawBlob, {
+      publicPath: MODEL_PUBLIC_PATH,
+      model,
+      device,
+      output: { format: 'image/x-rgba8', quality: 1 },
+      progress: (key: string, current: number, total: number) => {
+        const stage: RemovalProgressInfo['stage'] = key.startsWith('fetch:')
+          ? 'download'
+          : key.startsWith('compute:encode')
+            ? 'finalize'
+            : key.startsWith('compute:')
+              ? 'segment'
+              : 'prepare';
+        onProgress?.({ stage, key, current, total });
+      },
+    }).finally(() => {
+      fallbackInferenceBusy = false;
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      const onTimeoutAbort = () => reject(new DOMException('Cancelled', 'AbortError'));
+      abortController.signal.addEventListener('abort', onTimeoutAbort, { once: true });
+      timer = setTimeout(() => {
+        abortController.abort();
+        reject(
+          new Error(
+            'Background removal timed out on a slow connection or device. Tap Retry Removal or Keep Original Photo.'
+          )
+        );
+      }, timeoutMs);
+    });
+
+    const outBlob = await Promise.race([jobPromise, timeoutPromise]);
+    const outBuf = await outBlob.arrayBuffer();
+    return { rgbaBuffer: outBuf, stats: { ...loader.stats } };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(formatBackgroundRemovalError(err));
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
+    if (originalFetch) {
+      globalThis.fetch = originalFetch;
+    }
+  }
 }
 
-async function createThumbnailFromCanvas(
-  sourceCanvas: HTMLCanvasElement,
-  maxSide: number = THUMB_MAX_DIMENSION
-): Promise<Blob> {
-  const longest = Math.max(sourceCanvas.width, sourceCanvas.height);
-  const scale = longest > maxSide ? maxSide / longest : 1;
-  const w = Math.max(1, Math.round(sourceCanvas.width * scale));
-  const h = Math.max(1, Math.round(sourceCanvas.height * scale));
+const preloadPromises = new Map<string, Promise<void>>();
 
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas unavailable.');
-    ctx.drawImage(sourceCanvas, 0, 0, w, h);
-    return await encodePreferredStorageBlob(canvas, 0.82);
-  } finally {
-    releaseCanvas(canvas);
-  }
+/**
+ * Deduplicates model/WASM preloading in the isolated worker and warms the memoized ONNX session.
+ */
+export function preloadBackgroundRemoval(options?: {
+  model?: RemovalModelVariant;
+  device?: RemovalDevicePreference;
+}): Promise<void> {
+  const model = options?.model ?? 'isnet_fp16';
+  const device = options?.device ?? 'cpu';
+  const key = `${model}:${device}`;
+  const existing = preloadPromises.get(key);
+  if (existing) return existing;
+
+  const promise = runSerialized(async () => {
+    try {
+      await runWorkerPreload(model, device);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'WORKER_UNAVAILABLE' || msg === 'WORKER_FAILED') {
+        const loader = fallbackLoader ?? (fallbackLoader = new ModelAssetLoader());
+        await loader.ensureManifest();
+        const { preload } = await import('@imgly/background-removal');
+        await preload({
+          publicPath: MODEL_PUBLIC_PATH,
+          model,
+          device,
+          output: { format: 'image/x-rgba8', quality: 1 },
+        });
+      } else {
+        throw err;
+      }
+    }
+  }).catch((err) => {
+    preloadPromises.delete(key);
+    throw err;
+  });
+
+  preloadPromises.set(key, promise);
+  return promise;
 }
 
 /**
- * Re-encodes an existing stored garment image into compressed WebP master + <=300px thumbnail
+ * Re-encodes an existing stored garment image into adaptive <=768px WebP master + <=300px thumbnail
  * while preserving transparency and aspect ratio.
  */
 export async function reencodeStoredGarmentImages(inputBlob: Blob): Promise<{
@@ -874,13 +1335,18 @@ export async function reencodeStoredGarmentImages(inputBlob: Blob): Promise<{
   width: number;
   height: number;
 }> {
-  const { canvas, width, height } = await decodeImageToCanvas(inputBlob, MAX_OUTPUT_DIMENSION);
+  const { canvas } = await decodeImageToCanvas(inputBlob, MAX_OUTPUT_DIMENSION);
   try {
-    const [imageBlob, thumbBlob] = await Promise.all([
-      encodePreferredStorageBlob(canvas, 0.86),
-      createThumbnailFromCanvas(canvas, THUMB_MAX_DIMENSION),
+    const [master, thumbBlob] = await Promise.all([
+      encodeMasterImageAdaptive(canvas),
+      encodeThumbnailImageAdaptive(canvas),
     ]);
-    return { imageBlob, thumbBlob, width, height };
+    return {
+      imageBlob: master.blob,
+      thumbBlob,
+      width: master.width,
+      height: master.height,
+    };
   } finally {
     releaseCanvas(canvas);
   }
@@ -892,7 +1358,6 @@ export async function processGarmentWithBackgroundRemoval(
     signal?: AbortSignal;
     model?: RemovalModelVariant;
     qualityMode?: RemovalQualityMode;
-    preprocessFormat?: 'png' | 'jpeg';
     device?: RemovalDevicePreference;
     timeoutMs?: number;
     onProgress?: (info: RemovalProgressInfo) => void;
@@ -901,12 +1366,15 @@ export async function processGarmentWithBackgroundRemoval(
   const totalStart = performance.now();
   const qualityModeUsed: RemovalQualityMode =
     options?.qualityMode ??
-    (options?.model === 'isnet_quint8' ? 'fast' : options?.model === 'isnet_fp16' ? 'high' : getDefaultQualityMode());
+    (options?.model === 'isnet_quint8'
+      ? 'fast'
+      : options?.model === 'isnet_fp16'
+        ? 'high'
+        : getDefaultQualityMode());
   const model: RemovalModelVariant =
     options?.model ?? (qualityModeUsed === 'high' ? 'isnet_fp16' : 'isnet_quint8');
   const requestedDevice: RemovalDevicePreference = options?.device ?? 'cpu';
   const timeoutMs = options?.timeoutMs ?? DEFAULT_REMOVAL_TIMEOUT_MS;
-  const preprocessFormat = options?.preprocessFormat ?? 'png';
 
   if (options?.signal?.aborted) {
     throw new DOMException('Cancelled', 'AbortError');
@@ -920,26 +1388,21 @@ export async function processGarmentWithBackgroundRemoval(
     const preStart = performance.now();
     options?.onProgress?.({ stage: 'prepare', key: 'prepare:decode', current: 0, total: 1 });
 
-    const preScaleMax =
-      qualityModeUsed === 'high'
-        ? Math.max(getPreScaleLimitForDevice(), 1200)
-        : getPreScaleLimitForDevice();
+    const preScaleMax = getPreScaleLimit(qualityModeUsed);
     const { canvas: preCanvas, width: preW, height: preH } = await decodeImageToCanvas(
       inputBlob,
       preScaleMax
     );
-    let workingBlob: Blob;
+
     let alreadyCutout = false;
+    let rawRgba: Uint8ClampedArray;
     try {
       const preCtx = preCanvas.getContext('2d', { willReadFrequently: true });
-      if (preCtx && detectCanvasBorderTransparency(preCtx, preW, preH)) {
-        alreadyCutout = true;
-      }
-      workingBlob =
-        preprocessFormat === 'png'
-          ? await canvasToBlob(preCanvas, 'image/png')
-          : await canvasToBlob(preCanvas, 'image/jpeg', 0.92);
+      if (!preCtx) throw new Error('Canvas unavailable.');
+      alreadyCutout = detectCanvasBorderTransparency(preCtx, preW, preH);
+      rawRgba = new Uint8ClampedArray(preCtx.getImageData(0, 0, preW, preH).data);
     } finally {
+      // Explicitly release pre-scale canvas BEFORE ONNX inference allocates model tensors
       releaseCanvas(preCanvas);
     }
     const preProcessMs = Math.round(performance.now() - preStart);
@@ -949,40 +1412,52 @@ export async function processGarmentWithBackgroundRemoval(
     }
 
     const inferenceStart = performance.now();
-    let deviceUsed: RemovalDevicePreference = requestedDevice;
-    let segmentedBlob: Blob;
+    const deviceUsed: RemovalDevicePreference = requestedDevice;
+    let workerUsed = false;
+    let assetStats: ModelAssetStats | undefined;
+    let outputRgba: Uint8ClampedArray;
 
     if (alreadyCutout) {
       options?.onProgress?.({ stage: 'finalize', key: 'compute:encode', current: 3, total: 4 });
-      segmentedBlob = workingBlob;
+      outputRgba = rawRgba;
     } else {
-      activeProgressCallback = options?.onProgress ?? null;
+      // Keep a backup view/buffer only if worker startup fails and needs main-thread fallback
+      const transferCopy = rawRgba.slice();
       try {
-        const { removeBackground } = await import('@imgly/background-removal');
-        segmentedBlob = await withModelCacheFetch(async () => {
-          try {
-            return await withTimeout(
-              removeBackground(workingBlob, buildRemovalConfig(model, requestedDevice)),
-              timeoutMs,
-              options?.signal
-            );
-          } catch (err) {
-            if (err instanceof DOMException && err.name === 'AbortError') {
-              throw err;
-            }
-            if (requestedDevice === 'gpu') {
-              deviceUsed = 'cpu';
-              return await withTimeout(
-                removeBackground(workingBlob, buildRemovalConfig(model, 'cpu')),
-                timeoutMs,
-                options?.signal
-              );
-            }
-            throw err;
-          }
-        });
-      } finally {
-        activeProgressCallback = null;
+        const res = await runWorkerSegmentation(
+          transferCopy.buffer,
+          preW,
+          preH,
+          model,
+          requestedDevice,
+          timeoutMs,
+          options?.signal,
+          options?.onProgress
+        );
+        workerUsed = true;
+        assetStats = res.stats;
+        outputRgba = new Uint8ClampedArray(res.rgbaBuffer);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : '';
+        if (msg === 'WORKER_UNAVAILABLE' || msg === 'WORKER_FAILED') {
+          const fallbackRes = await runFallbackSegmentation(
+            rawRgba,
+            preW,
+            preH,
+            model,
+            requestedDevice,
+            timeoutMs,
+            options?.signal,
+            options?.onProgress
+          );
+          assetStats = fallbackRes.stats;
+          outputRgba = new Uint8ClampedArray(fallbackRes.rgbaBuffer);
+        } else {
+          throw err;
+        }
       }
     }
     const inferenceAndInitMs = Math.round(performance.now() - inferenceStart);
@@ -992,26 +1467,27 @@ export async function processGarmentWithBackgroundRemoval(
     }
 
     const postStart = performance.now();
-    const trimmed = await trimAndNormalizeCutout(segmentedBlob);
+    const trimmed = buildRefinedCanvasFromRgba(outputRgba, preW, preH);
     try {
       const ctx = trimmed.canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) throw new Error('Canvas unavailable.');
 
       const colorHex = extractDominantColor(ctx, trimmed.width, trimmed.height, true);
       const { colorName, undertone } = describeHexColor(colorHex);
-      const [imageBlob, thumbBlob, taggingBlob] = await Promise.all([
-        encodePreferredStorageBlob(trimmed.canvas, 0.9),
-        createThumbnailFromCanvas(trimmed.canvas, THUMB_MAX_DIMENSION),
+      const [master, thumbBlob, taggingBlob] = await Promise.all([
+        encodeMasterImageAdaptive(trimmed.canvas),
+        encodeThumbnailImageAdaptive(trimmed.canvas),
         createTaggingCompositeBlob(trimmed.canvas),
       ]);
+      const imageHash = await computeBlobSha256(master.blob);
       const postProcessMs = Math.round(performance.now() - postStart);
       const totalMs = Math.round(performance.now() - totalStart);
 
       return {
-        imageBlob,
+        imageBlob: master.blob,
         thumbBlob,
-        width: trimmed.width,
-        height: trimmed.height,
+        width: master.width,
+        height: master.height,
         cutoutStatus: trimmed.hasAlphaTransparency ? 'transparent' : 'original',
         qualityModeUsed,
         qualityReport: trimmed.qualityReport,
@@ -1019,6 +1495,7 @@ export async function processGarmentWithBackgroundRemoval(
         colorName,
         undertone,
         taggingBlob,
+        imageHash,
         timings: {
           model,
           deviceUsed,
@@ -1026,12 +1503,41 @@ export async function processGarmentWithBackgroundRemoval(
           inferenceAndInitMs,
           postProcessMs,
           totalMs,
+          workerUsed,
+          assetStats,
         },
       };
     } finally {
       releaseCanvas(trimmed.canvas);
     }
   });
+}
+
+export async function computeBlobSha256(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  if (
+    typeof crypto !== 'undefined' &&
+    crypto.subtle &&
+    typeof crypto.subtle.digest === 'function'
+  ) {
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const bytes = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i]!.toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  // Deterministic non-crypto fallback for restricted test environments
+  const bytes = new Uint8Array(buf);
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ b, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}${bytes.length.toString(16).padStart(8, '0')}`;
 }
 
 export async function processOriginalGarmentFallback(
@@ -1044,22 +1550,90 @@ export async function processOriginalGarmentFallback(
 
     const colorHex = extractDominantColor(ctx, width, height, false);
     const { colorName, undertone } = describeHexColor(colorHex);
-    const [imageBlob, thumbBlob, taggingBlob] = await Promise.all([
-      encodePreferredStorageBlob(canvas, 0.86),
-      createThumbnailFromCanvas(canvas, THUMB_MAX_DIMENSION),
+    const [master, thumbBlob, taggingBlob] = await Promise.all([
+      encodeMasterImageAdaptive(canvas),
+      encodeThumbnailImageAdaptive(canvas),
       createTaggingCompositeBlob(canvas),
     ]);
+    const imageHash = await computeBlobSha256(master.blob);
 
     return {
-      imageBlob,
+      imageBlob: master.blob,
       thumbBlob,
-      width,
-      height,
+      width: master.width,
+      height: master.height,
       cutoutStatus: 'original',
       colorHex,
       colorName,
       undertone,
       taggingBlob,
+      imageHash,
+    };
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
+/**
+ * Prepares an externally processed garment image (from ChatGPT / ZIP / JSON smart import):
+ * - Decodes with orientation awareness and <= 768px cap without running background removal or vision APIs
+ * - Detects transparency automatically and preserves alpha
+ * - Encodes adaptive <= 768px WebP master and auto-generates <= 300px WebP thumbnail
+ * - Computes SHA-256 fingerprint for duplicate detection
+ */
+export async function prepareImportedGarmentImage(
+  inputBlob: Blob,
+  suppliedThumbBlob?: Blob | null
+): Promise<{
+  imageBlob: Blob;
+  thumbBlob: Blob;
+  width: number;
+  height: number;
+  cutoutStatus: 'transparent' | 'original';
+  colorHex: string;
+  colorName: string;
+  undertone: Undertone;
+  imageHash: string;
+}> {
+  const { canvas, width, height } = await decodeImageToCanvas(inputBlob, MAX_OUTPUT_DIMENSION);
+  try {
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas unavailable.');
+
+    const hasTransparency = detectCanvasBorderTransparency(ctx, width, height);
+    const colorHex = extractDominantColor(ctx, width, height, hasTransparency);
+    const { colorName, undertone } = describeHexColor(colorHex);
+
+    const master = await encodeMasterImageAdaptive(canvas);
+
+    let thumbBlob: Blob;
+    if (suppliedThumbBlob && suppliedThumbBlob.size > 0) {
+      try {
+        const thumbDecoded = await decodeImageToCanvas(suppliedThumbBlob, THUMB_MAX_DIMENSION);
+        try {
+          thumbBlob = await encodeThumbnailImageAdaptive(thumbDecoded.canvas);
+        } finally {
+          releaseCanvas(thumbDecoded.canvas);
+        }
+      } catch {
+        thumbBlob = await encodeThumbnailImageAdaptive(canvas);
+      }
+    } else {
+      thumbBlob = await encodeThumbnailImageAdaptive(canvas);
+    }
+
+    const imageHash = await computeBlobSha256(master.blob);
+
+    return {
+      imageBlob: master.blob,
+      thumbBlob,
+      width: master.width,
+      height: master.height,
+      cutoutStatus: hasTransparency ? 'transparent' : 'original',
+      colorHex,
+      colorName,
+      undertone,
+      imageHash,
     };
   } finally {
     releaseCanvas(canvas);

@@ -2,19 +2,19 @@
 
 ## RESUME HERE
 
-- **Last Completed Task:** **Visual Upgrade — Showroom Mannequin Outfit Preview & Studio Frosted Glassmorphism** completed and verified (`OutfitPreviewDialog.tsx`, `SwipeDeck.tsx`, `StudioView.tsx`, `AppShell.tsx`, `globals.css`, `IMPLEMENTATION.md`, `PROJECT_HANDOVER.md`). Changes are **uncommitted locally pending owner review/push** (`main` currently at `87e3ebc`).
-- **Current Implementation Status:** Core app, camera capture, high-accuracy local background removal (`isnet_fp16` default + `refineAlphaMask()`), fluid interruptible Studio swipe animations on layered frosted smoked-glass decks, headless mannequin architectural showroom Outfit Preview, two-tier transparent WebP image storage, Settings storage breakdown + cleanup actions, IndexedDB storage, harmony engine, weekly planner, PWA shell, and atomic distributed API quota are all implemented and verified against `next start`.
+- **Last Completed Task:** **Google Workspace Cloud Backend (Sheets + Private Drive) & Smart Bulk Import/Export (ZIP & JSON)** completed and verified (`src/lib/cloud/*`, `src/app/api/auth/google/*`, `src/app/api/cloud/*`, `src/lib/storage/{db,smartImport,wardrobeRepo}.ts`, `IMPORT_FORMAT.md`, `docs/examples/`). Verified across `40/40` unit tests, `17` App Router build routes, and `16/16` Playwright E2E specs.
+- **Current Implementation Status:** Core app, camera capture (direct capture scaling), worker-isolated local background removal (`ModelAssetLoader` + terminable `segmentation.worker.ts`), orientation-aware decode & adaptive WebP compression, Dexie `v2` IndexedDB cache, Google Sheets metadata sync + Private Google Drive (`appDataFolder`) binary image storage + AES-256-GCM HttpOnly OAuth PKCE sessions + modular `WardrobeCloudAdapter` (`SupabaseBackendAdapter` migration blueprint), Smart ZIP/JSON bulk import/export (Append & Replace, SHA-256 duplicate detection, auto-thumbnails, skips bg-removal/vision), fluid Studio swipe animations, architectural showroom Outfit Preview, PWA shell, and atomic distributed Redis API quota are all implemented and verified.
 - **Remaining Limitations & Concerns:**
-  1. **CSP `'unsafe-eval'` Concern (P1):** `next.config.ts` permits `'unsafe-eval'` + `blob:` in `script-src` for `onnxruntime-web` WASM glue inside `@imgly/background-removal@1.7.0`. Future hardening should isolate segmentation in a dedicated worker or move to an ONNX runtime free of dynamic JS evaluation.
+  1. **CSP `'unsafe-eval'` Concern (P1):** `next.config.ts` permits `'unsafe-eval'` + `blob:` in `script-src` for `onnxruntime-web` WASM glue inside `@imgly/background-removal@1.7.0`. Future hardening should isolate WASM loading in a separate origin or move to an ONNX runtime free of dynamic JS evaluation (`connect-src` was tightened to `'self' blob: https://staticimgly.com`).
   2. **Background Removal Licensing Blocker (P1):** `@imgly/background-removal@1.7.0` is **AGPL-3.0** and retains nested `zod@^3.23.8` (`GHSA-mrhx-c7xc-m3w5`); no `< 50 MB` commercially permissive garment ONNX weight alternative is approved yet (see Section 8).
   3. **2.5D Showroom vs Full 3D (Architectural Note):** Outfit Preview uses a fast, dependency-free 2.5D architectural mannequin showroom + pixel-aware cutout alignment; true cloth-draped 3D avatar reconstruction remains deferred unless multi-view scans or meshes are added.
-  4. **Physical-Device Matrix Pending (P1):** Real physical Android Chrome / Android PWA / iOS Safari feel and live Vision API E2E remain for owner verification.
+  4. **Physical-Device Matrix Pending (P1):** Real physical Android Chrome / Android PWA / iOS Safari hardware testing and live Vision API E2E remain for owner verification.
 - **Relevant Source Files:**
-  - `src/components/studio/OutfitPreviewDialog.tsx` — curved arch showroom, metallic plinth, headless matte-gray neck + boots, pixel-measured collar/waist/shoe overlap, subtle 2.5D perspective tilt
-  - `src/app/globals.css`, `src/components/studio/SwipeDeck.tsx`, `src/components/studio/StudioView.tsx`, `src/components/shell/AppShell.tsx` — layered smoked-glass decks, specular rim highlights, fanned stack, studio backlight, frosted nav/controls
-  - `src/lib/image/pipeline.ts` & `src/components/scanner/AddGarmentView.tsx` — `isnet_fp16` + `refineAlphaMask()` + two-tier WebP storage + camera lifecycle
-  - `src/lib/storage/storageAudit.ts`, `src/components/settings/SettingsView.tsx`, `src/components/providers/WardrobeSessionProvider.tsx`
-- **Next Development Priorities:** Owner review & deploy latest commit → execute physical-device checklist (`IMPLEMENTATION.md`) on `https://mywardrobeos.vercel.app` → eliminate `'unsafe-eval'` → resolve `@imgly/background-removal` AGPL-3.0 dependency upon owner decision.
+  - `src/lib/image/modelLoader.ts`, `src/lib/image/segmentation.worker.ts`, `src/lib/image/pipeline.ts` — versioned validated chunk loader, terminable worker isolation, `isnet_fp16` + `refineAlphaMask()`, orientation-aware resize decode, adaptive WebP/JPEG encoding
+  - `src/components/scanner/AddGarmentView.tsx` — direct capture frame downscaling, camera lifecycle, memory cleanup
+  - `src/lib/storage/storageAudit.ts`, `src/components/settings/SettingsView.tsx`, `public/sw.js`, `next.config.ts` — oversized-WebP repair, storage breakdown, cache separation, CSP headers
+  - `src/components/studio/{OutfitPreviewDialog,SwipeDeck,StudioView}.tsx`, `src/app/globals.css`, `src/components/shell/AppShell.tsx`
+- **Next Development Priorities:** Owner review & push latest changes → execute physical-device checklist (`IMPLEMENTATION.md`) on `https://mywardrobeos.vercel.app` → eliminate `'unsafe-eval'` → resolve `@imgly/background-removal` AGPL-3.0 dependency upon owner decision.
 
 ---
 
@@ -210,11 +210,12 @@ The current UI is **approved and frozen**. Preserve:
 
 | Check | Result | Scope / Conditions |
 |---|---|---|
-| `npm run typecheck` | **PASS** (0 errors) | Real (`tsc --noEmit` after visual upgrade) |
-| `npm run lint` | **PASS** (0 errors, 0 warnings) | Real (`eslint .` after visual upgrade) |
-| `npm test` (`vitest run`) | **PASS** (5 files, **26/26** tests) | Real (`fake-indexeddb`, `refineAlphaMask`, two-tier `thumbBlob`, backup exclusion, storage breakdown, quota message, scoped events, harmony, colors; mocked Upstash/providers) |
-| `npm run build` | **PASS** (10 App Router routes) | Real (`next build` production bundle after visual upgrade) |
-| `npm run test:e2e` | **PASS** (**12/12** Playwright tests, `28.1s`) | Real production `next start`: `phase2`, `phase3`, `phase4`, `phase4c1`, `phase4d`, and `phase4e` |
+| `npm run typecheck` | **PASS** (0 errors) | Real (`tsc --noEmit` after cloud backend & smart import) |
+| `npm run lint` | **PASS** (0 errors, 0 warnings) | Real (`eslint .` after cloud backend & smart import) |
+| `npm test` (`vitest run`) | **PASS** (8 files, **40/40** tests) | Real (`cloud-backend`, `smart-import`, `model-loader`, `fake-indexeddb`, `refineAlphaMask`, oversized WebP audit, harmony, colors; mocked HTTP fetch/Upstash) |
+| `npm run build` | **PASS** (17 App Router routes) | Real (`next build` with Google OAuth, Sheets/Drive cloud routes & `segmentation.worker.ts`) |
+| `npm run test:e2e` | **PASS** (**16/16** Playwright tests, `1.3m`) | Real production `next start`: `phase2`, `phase3`, `phase4`, `phase4-bg-storage`, `phase4c1`, `phase4d`, `phase4e`, `phase5-cloud-import` (simulated OAuth/Sheets/Drive across isolated BrowserContexts) |
+| **9–12 MB Real-Network Benchmark & Recovery** | **COMPLETED AND VERIFIED** | Real `staticimgly.com` + `9.96–12.18 MB` (`2600×3200`–`2800×3400`): Cold (`38.5s` w/ 2 dropped chunks recovered), Corrupt Cache auto-repair (`12.4s`), Warm (`10.2s`, `0` network), Master `81.6–101.9 KB` WebP (`<=768px`), Thumb `17.7–22.8 KB`, Total IDB `332 KB`; 4× CPU Mobile cancel (`3.8s`) & retry (`25.5s`), `0` console/page errors |
 | **Segmentation Quality Benchmark (7 Categories)** | **COMPLETED AND VERIFIED** | Before (`isnet_quint8`+JPEG) vs After (`isnet_fp16`+PNG+`refineAlphaMask`): `white-shirt` `847->1` components (`IoU 0.9860`), `floral-shirt` `IoU 0.9955` (`0.27%` haze), `blue-jeans` `564->1` (`IoU 0.9957`), `beige-cargo` `928->1` (`IoU 0.9883`), `black`/`checked`/`striped` `IoU 0.9919–0.9930`, `~9.0–9.8s` cached, `52–90 KB` WebP |
 | **Studio Swipe Benchmark (4× CPU, 390px)** | **COMPLETED AND VERIFIED** | Post-glassmorphism upgrade (`next start`): Demo rapid swipes `5/5` registered (`02/06 -> 01/06`), `16.53 ms` avg frame duration; 60-item IDB rapid swipes `5/5` registered (`01/30 -> 06/30`), `0` Object URL churn, `0` `getAll` reads, `16.48 ms` avg frame duration |
 | **Live Camera (Physical Phone)** | **Confirmed by Owner** | Owner confirmed Phase 4B camera fix resolved black preview / Android issues |

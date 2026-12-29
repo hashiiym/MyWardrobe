@@ -18,7 +18,7 @@ import {
   type RepoChangeScope,
 } from '@/lib/storage/wardrobeRepo';
 import { exportBackup, importBackup } from '@/lib/storage/backup';
-import { getStorageBreakdown } from '@/lib/storage/storageAudit';
+import { getStorageBreakdown, isGarmentOptimizable } from '@/lib/storage/storageAudit';
 import { StorageQuotaError } from '@/lib/storage/wardrobeRepo';
 import { formatLocalDateKey, getMondayOfWeek } from '@/lib/dates';
 
@@ -370,5 +370,40 @@ describe('wardrobeRepo & backup', () => {
 
     const quotaErr = new StorageQuotaError();
     expect(quotaErr.message).toMatch(/model cache|optimize wardrobe/i);
+  });
+
+  it('flags oversized WebP masters and thumbnails while sparing already-compact WebP items', () => {
+    const compactMaster = new Blob([new Uint8Array(68_000)], { type: 'image/webp' });
+    const compactThumb = new Blob([new Uint8Array(12_000)], { type: 'image/webp' });
+    expect(
+      isGarmentOptimizable({
+        width: 700,
+        height: 768,
+        imageBlob: compactMaster,
+        thumbBlob: compactThumb,
+      })
+    ).toBe(false);
+
+    // Oversized > 120 KB WebP master MUST be flagged for optimization
+    const oversizeWebpMaster = new Blob([new Uint8Array(165_000)], { type: 'image/webp' });
+    expect(
+      isGarmentOptimizable({
+        width: 768,
+        height: 768,
+        imageBlob: oversizeWebpMaster,
+        thumbBlob: compactThumb,
+      })
+    ).toBe(true);
+
+    // Oversized > 25 KB WebP thumbnail MUST be flagged for optimization
+    const oversizeWebpThumb = new Blob([new Uint8Array(40_000)], { type: 'image/webp' });
+    expect(
+      isGarmentOptimizable({
+        width: 700,
+        height: 768,
+        imageBlob: compactMaster,
+        thumbBlob: oversizeWebpThumb,
+      })
+    ).toBe(true);
   });
 });

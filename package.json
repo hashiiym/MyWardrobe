@@ -16,6 +16,7 @@
     "@google/genai": "^3.7.0",
     "@imgly/background-removal": "^1.7.0",
     "dexie": "^4.4.7",
+    "fflate": "^0.8.4",
     "geist": "^1.9.2",
     "groq-sdk": "^1.6.0",
     "lucide-react": "^1.88.0",

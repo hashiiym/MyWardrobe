@@ -15,7 +15,7 @@ const cspDirectives = [
   "font-src 'self' data:",
   "media-src 'self' blob: mediastream:",
   "worker-src 'self' blob:",
-  "connect-src 'self' blob: https://staticimgly.com https://unpkg.com https://cdn.jsdelivr.net",
+  "connect-src 'self' blob: https://staticimgly.com",
   "manifest-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",

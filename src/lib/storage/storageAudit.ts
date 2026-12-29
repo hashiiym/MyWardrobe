@@ -1,8 +1,17 @@
 import { getDb } from '@/lib/storage/db';
-import { __notifyRepoChangedForStorage } from '@/lib/storage/wardrobeRepo';
-import { MAX_OUTPUT_DIMENSION, reencodeStoredGarmentImages } from '@/lib/image/pipeline';
+import { __notifyRepoChangedForStorage, StorageQuotaError } from '@/lib/storage/wardrobeRepo';
+import {
+  MASTER_TARGET_MAX_BYTES,
+  MAX_OUTPUT_DIMENSION,
+  MODEL_CACHE_PREFIX,
+  THUMB_MAX_DIMENSION,
+  THUMB_TARGET_MAX_BYTES,
+  reencodeStoredGarmentImages,
+} from '@/lib/image/pipeline';
+import { inspectImageDimensions } from '@/lib/storage/backup';
+import { detectImageSignature } from '@/lib/vision/schema';
+import type { Garment } from '@/types/wardrobe';
 
-const MODEL_CACHE_PREFIX = 'my-wardrobe-models-';
 const APP_CACHE_PREFIX = 'my-wardrobe-';
 
 export interface StorageBreakdown {
@@ -22,6 +31,36 @@ export function formatBytesCompact(bytes: number): string {
     return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   }
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function isGarmentOptimizable(g: Pick<Garment, 'width' | 'height' | 'imageBlob' | 'thumbBlob'>): boolean {
+  const masterBytes = g.imageBlob?.size ?? 0;
+  const thumbBytes = g.thumbBlob?.size ?? 0;
+  const oversizeDims = Math.max(g.width, g.height) > MAX_OUTPUT_DIMENSION;
+  const oversizeMaster =
+    masterBytes > MASTER_TARGET_MAX_BYTES ||
+    (g.imageBlob?.type !== 'image/webp' && masterBytes > 90_000);
+  const oversizeThumb = thumbBytes > THUMB_TARGET_MAX_BYTES;
+  const legacyMissingThumb =
+    !g.thumbBlob &&
+    (oversizeDims || g.imageBlob?.type !== 'image/webp' || masterBytes > 45_000);
+
+  return oversizeDims || oversizeMaster || oversizeThumb || legacyMissingThumb;
+}
+
+async function validateImageBlob(blob: Blob, maxDimension: number): Promise<boolean> {
+  if (!blob || blob.size === 0) return false;
+  try {
+    const headerSlice = blob.slice(0, 64);
+    const bytes = new Uint8Array(await headerSlice.arrayBuffer());
+    const sig = detectImageSignature(bytes);
+    if (!sig) return false;
+    const dims = inspectImageDimensions(bytes, sig);
+    if (!dims || dims.width <= 0 || dims.height <= 0) return false;
+    return Math.max(dims.width, dims.height) <= maxDimension;
+  } catch {
+    return false;
+  }
 }
 
 async function measureCacheBytes(cacheName: string): Promise<number> {
@@ -61,11 +100,7 @@ export async function getStorageBreakdown(): Promise<StorageBreakdown> {
       const thumbBytes = g.thumbBlob?.size ?? 0;
       wardrobeImagesBytes += masterBytes + thumbBytes;
 
-      const missingThumb = !g.thumbBlob;
-      const oversizeMaster =
-        Math.max(g.width, g.height) > MAX_OUTPUT_DIMENSION ||
-        (g.imageBlob?.type !== 'image/webp' && masterBytes > 90_000);
-      if (missingThumb || oversizeMaster) {
+      if (isGarmentOptimizable(g)) {
         optimizableCount += 1;
       }
     }
@@ -146,35 +181,62 @@ export async function optimizeWardrobeStorage(): Promise<{
   let savedBytes = 0;
 
   for (const g of garments) {
-    const masterBytes = g.imageBlob?.size ?? 0;
-    const missingThumb = !g.thumbBlob;
-    const shouldCompressMaster =
-      Math.max(g.width, g.height) > MAX_OUTPUT_DIMENSION ||
-      (g.imageBlob?.type !== 'image/webp' && masterBytes > 90_000);
+    if (!isGarmentOptimizable(g)) continue;
 
-    if (!missingThumb && !shouldCompressMaster) continue;
+    const masterBytes = g.imageBlob?.size ?? 0;
+    const prevTotal = masterBytes + (g.thumbBlob?.size ?? 0);
+    const oversizeDims = Math.max(g.width, g.height) > MAX_OUTPUT_DIMENSION;
 
     try {
       const reencoded = await reencodeStoredGarmentImages(g.imageBlob);
-      const nextMaster =
-        shouldCompressMaster && reencoded.imageBlob.size < masterBytes
-          ? reencoded.imageBlob
-          : g.imageBlob;
-      const nextW = nextMaster === reencoded.imageBlob ? reencoded.width : g.width;
-      const nextH = nextMaster === reencoded.imageBlob ? reencoded.height : g.height;
-      const prevTotal = masterBytes + (g.thumbBlob?.size ?? 0);
-      const nextTotal = nextMaster.size + reencoded.thumbBlob.size;
+      const [validMaster, validThumb] = await Promise.all([
+        validateImageBlob(reencoded.imageBlob, MAX_OUTPUT_DIMENSION),
+        validateImageBlob(reencoded.thumbBlob, THUMB_MAX_DIMENSION),
+      ]);
+      if (!validMaster || !validThumb) {
+        continue;
+      }
+
+      const masterShrankOrResized =
+        reencoded.imageBlob.size < masterBytes || oversizeDims;
+      const candidateMaster = masterShrankOrResized ? reencoded.imageBlob : g.imageBlob;
+      const nextW = candidateMaster === reencoded.imageBlob ? reencoded.width : g.width;
+      const nextH = candidateMaster === reencoded.imageBlob ? reencoded.height : g.height;
+
+      let candidateThumb = g.thumbBlob;
+      if (!g.thumbBlob) {
+        if (
+          candidateMaster.size + reencoded.thumbBlob.size <= prevTotal ||
+          (oversizeDims && candidateMaster === reencoded.imageBlob)
+        ) {
+          candidateThumb = reencoded.thumbBlob;
+        }
+      } else if (reencoded.thumbBlob.size < g.thumbBlob.size) {
+        candidateThumb = reencoded.thumbBlob;
+      }
+
+      const nextTotal = candidateMaster.size + (candidateThumb?.size ?? 0);
+      const changed = candidateMaster !== g.imageBlob || candidateThumb !== g.thumbBlob;
+      if (!changed) continue;
+      // Never increase total storage unless we strictly had to downscale oversized pixels
+      if (!oversizeDims && nextTotal >= prevTotal) {
+        continue;
+      }
 
       await db.garments.update(g.id, {
-        imageBlob: nextMaster,
-        thumbBlob: reencoded.thumbBlob,
+        imageBlob: candidateMaster,
+        ...(candidateThumb ? { thumbBlob: candidateThumb } : {}),
         width: nextW,
         height: nextH,
         updatedAt: Date.now(),
       });
       optimizedCount += 1;
       savedBytes += Math.max(0, prevTotal - nextTotal);
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('QuotaExceededError') || msg.toLowerCase().includes('quota')) {
+        throw new StorageQuotaError();
+      }
       // Skip any unreadable image without risking data loss
     }
   }

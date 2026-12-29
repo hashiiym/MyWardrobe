@@ -1,21 +1,39 @@
 import Dexie, { type Table } from 'dexie';
-import type { AppSettings, Garment, WearEvent, WeekPlan } from '@/types/wardrobe';
+import type {
+  AppSettings,
+  Garment,
+  SyncMetaRecord,
+  TombstoneRecord,
+  WearEvent,
+  WeekPlan,
+} from '@/types/wardrobe';
 
 export class MyWardrobeDB extends Dexie {
   garments!: Table<Garment, string>;
   weeks!: Table<WeekPlan, string>;
   wearEvents!: Table<WearEvent, string>;
   settings!: Table<AppSettings, string>;
+  tombstones!: Table<TombstoneRecord, string>;
+  syncMeta!: Table<SyncMetaRecord, string>;
 
   constructor() {
     super('my-wardrobe-db');
 
-    // Version 1 schema per PRD Section 5.1 (never index imageBlob)
     this.version(1).stores({
       garments: 'id, category, createdAt, lastWornAt',
       weeks: 'weekStart',
       wearEvents: 'id, &dateKey, topId, bottomId, wornAt',
       settings: 'id',
+    });
+
+    // Version 2 schema adds sync metadata, image deduplication hash, Drive file IDs, and deletion tombstones
+    this.version(2).stores({
+      garments: 'id, category, createdAt, lastWornAt, updatedAt, imageHash, driveFileId',
+      weeks: 'weekStart, updatedAt',
+      wearEvents: 'id, &dateKey, topId, bottomId, wornAt',
+      settings: 'id',
+      tombstones: 'id, entityType, deletedAt',
+      syncMeta: 'id',
     });
   }
 }

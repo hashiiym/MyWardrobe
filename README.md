@@ -65,7 +65,8 @@ The philosophy is **silent intelligence**: useful recommendation logic underneat
 | **Optional vision tagging** | Gemini and Groq can prefill garment attributes after consent. Manual editing works without either provider. |
 | **Weekly planner** | Plan Monday–Saturday outfits, lock combinations, mark outfits worn and undo wear events. |
 | **Local-first PWA** | Install on supported phones and desktops; browse saved clothes and find combinations offline after setup. |
-| **Storage & backups** | Efficient transparent images, storage breakdown, safe cache controls and JSON export/import. |
+| **Storage & backups** | Efficient transparent images, storage breakdown, safe cache controls, ZIP & JSON export, and Smart Import ([IMPORT_FORMAT.md](IMPORT_FORMAT.md)). |
+| **Cloud sync (optional)** | Sign in with Google to sync wardrobe metadata to Google Sheets and garment images privately in Drive `appDataFolder`, with automatic fresh-browser restore. |
 | **Demo mode** | Explore nine bundled sample garments without mixing them with personal wardrobe data. |
 
 ## How it works
@@ -129,9 +130,10 @@ MyWardrobe/
 │   │   ├── pwa/              # Service worker and app installation
 │   │   └── shell/            # Responsive navigation
 │   ├── lib/
+│   │   ├── cloud/            # Modular Google Sheets, Drive & OAuth adapters
 │   │   ├── harmony/          # Local outfit recommendation engine
-│   │   ├── image/            # Segmentation and image processing
-│   │   ├── storage/          # IndexedDB, repository and backups
+│   │   ├── image/            # Worker segmentation, loader and compression
+│   │   ├── storage/          # IndexedDB v2, backups and smart ZIP/JSON import
 │   │   ├── vision/           # Server-only tagging and quota enforcement
 │   │   └── demo/             # Isolated sample inventory
 │   └── types/                # Domain models
@@ -140,7 +142,8 @@ MyWardrobe/
 │   ├── sw.js                 # Versioned service worker
 │   └── offline.html
 ├── tests/                    # Unit and browser tests
-├── docs/                     # Assets and QA evidence
+├── docs/                     # Assets, examples and QA evidence
+├── IMPORT_FORMAT.md          # Smart ZIP/JSON import schema & samples
 ├── IMPLEMENTATION.md         # Development and verification history
 ├── SECURITY_AUDIT.md          # Security and dependency review
 └── PROJECT_HANDOVER.md       # Continuation context
@@ -186,11 +189,17 @@ VISION_CLIENT_BURST_MAX=4
 
 # Optional owner-only access protection
 VISION_OWNER_TOKEN=
+
+# Optional Google Workspace Cloud Sync (Google Sheets + Drive appDataFolder)
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+CLOUD_SESSION_SECRET=
 ```
 
 1. Obtain credentials from [Google AI Studio](https://aistudio.google.com/apikey) and/or [Groq Console](https://console.groq.com/keys). Select an active image-capable model supported by your account.
 2. Create a Redis database in [Upstash](https://console.upstash.com/) and copy its REST URL and read/write token for production quota enforcement.
-3. Restart the development server after setting environment variables. For deployment, set the same values in Vercel's environment settings and redeploy.
+3. To enable Google Cloud Sync, create a free **OAuth 2.0 Web Client** in Google Cloud Console (enable Google Sheets API & Google Drive API), authorize `/api/auth/google/callback`, and set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and a random `CLOUD_SESSION_SECRET`.
+4. Restart the development server after setting environment variables. For deployment, set the same values in Vercel's environment settings and redeploy.
 
 Keep keys server-side. Never commit `.env.local`, use `NEXT_PUBLIC_` for secrets, or paste secrets into issues. Free-tier usage is subject to provider limits and account billing configuration.
 
@@ -240,7 +249,7 @@ npm run start -- -H 127.0.0.1 -p 3099
 npm run test:e2e
 ```
 
-The latest implementation report records **26/26 unit tests**, **12/12 Playwright tests**, and successful typecheck, lint and production build. These are reported results; physical-device sign-off and live provider verification remain separate tasks.
+The latest implementation report records **40/40 unit tests**, **16/16 Playwright tests**, and successful typecheck, lint and production build. These are reported results; physical-device sign-off, live interactive Google OAuth login and live provider verification remain separate tasks.
 
 Deploy as a regular Next.js application, not a static export. Server-side vision tagging requires a server runtime; camera and PWA features require HTTPS outside localhost.
 
@@ -257,6 +266,7 @@ My Wardrobe is a working, evolving MVP. The showroom is an approximate 2.5D styl
 ## Project notes & licensing
 
 - [Implementation history and benchmarks](IMPLEMENTATION.md)
+- [Smart import format specification](IMPORT_FORMAT.md)
 - [Security and dependency audit](SECURITY_AUDIT.md)
 - [Project handover](PROJECT_HANDOVER.md)
 - [Asset inventory](docs/ASSET_MAP.md)

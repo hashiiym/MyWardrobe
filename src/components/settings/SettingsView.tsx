@@ -4,10 +4,14 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import Link from 'next/link';
 import {
   ChevronRight,
+  Cloud,
   Download,
+  FileArchive,
   HardDrive,
   Info,
   Layers,
+  LogOut,
+  RefreshCw,
   RotateCcw,
   Shield,
   Smartphone,
@@ -20,7 +24,14 @@ import { AppShell } from '@/components/shell/AppShell';
 import { BrandMark } from '@/components/brand/BrandMark';
 import { useWardrobeSession } from '@/components/providers/WardrobeSessionProvider';
 import { applyServiceWorkerUpdate } from '@/components/pwa/ServiceWorkerRegister';
-import { exportBackup, importBackup } from '@/lib/storage/backup';
+import { exportBackup } from '@/lib/storage/backup';
+import {
+  commitSmartImport,
+  exportWardrobeZipBlob,
+  inspectSmartImportFile,
+  type SmartImportMode,
+  type SmartImportPreview,
+} from '@/lib/storage/smartImport';
 import {
   clearModelCache,
   clearTemporaryAppCache,
@@ -59,7 +70,9 @@ type ConfirmAction =
   | 'clear_wear'
   | 'reset_all'
   | 'clear_model_cache'
-  | { type: 'import'; json: string };
+  | 'restore_cloud'
+  | { type: 'import_ready'; fileName: string; preview: SmartImportPreview }
+  | { type: 'import_invalid'; message: string };
 
 export function SettingsView() {
   const {
@@ -68,10 +81,19 @@ export function SettingsView() {
     exitDemoMode,
     clearWearHistory,
     resetAllLocalData,
+    cloudSession,
+    cloudSyncStatus,
+    lastSyncedAt,
+    cloudSyncError,
+    triggerCloudSync,
+    restoreFromCloudWithConfirm,
+    signOutCloud,
+    refreshCloudSession,
     showStatusBanner,
   } = useWardrobeSession();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importMode, setImportMode] = useState<SmartImportMode>('append');
   const [storageEstimate, setStorageEstimate] = useState<string>('Checking...');
   const [storageBreakdown, setStorageBreakdown] = useState<StorageBreakdown | null>(null);
   const [storageDetailsOpen, setStorageDetailsOpen] = useState(false);
@@ -156,6 +178,21 @@ export function SettingsView() {
     return () => window.removeEventListener('keydown', onKey);
   }, [busy, confirmAction, installModalOpen]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const cloudFlag = params.get('cloud');
+    const cloudErr = params.get('cloudError');
+    if (cloudFlag === 'connected') {
+      void refreshCloudSession();
+      showStatusBanner('Connected Google Sheets & Drive sync.');
+      window.history.replaceState({}, '', '/settings');
+    } else if (cloudErr) {
+      showStatusBanner(`Google Sign-in unsuccessful (${cloudErr.replace(/_/g, ' ')}).`);
+      window.history.replaceState({}, '', '/settings');
+    }
+  }, [refreshCloudSession, showStatusBanner]);
+
   const handleRequestPersistence = async () => {
     if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
       showStatusBanner('Persistent storage request is not supported in this browser.');
@@ -206,16 +243,44 @@ export function SettingsView() {
     }
   };
 
+  const handleExportZip = async () => {
+    setBusy(true);
+    try {
+      const { blob, garmentsCount } = await exportWardrobeZipBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `my-wardrobe-package-${formatLocalDateKey(new Date())}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showStatusBanner(`Exported ZIP package (${garmentsCount} garments).`);
+    } catch (err) {
+      showStatusBanner(err instanceof Error ? err.message : 'ZIP export failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const text = await file.text().catch(() => '');
-    if (!text) {
-      showStatusBanner('Could not read backup file.');
-      return;
+    setBusy(true);
+    try {
+      const preview = await inspectSmartImportFile(file);
+      setImportMode(preview.format === 'backup-json' ? 'replace' : 'append');
+      setConfirmAction({ type: 'import_ready', fileName: file.name, preview });
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : 'Invalid or unsupported import file.';
+      const normalizedMsg = rawMsg.toLowerCase().includes('invalid')
+        ? rawMsg
+        : `Import file is invalid or unsupported: ${rawMsg}`;
+      setConfirmAction({ type: 'import_invalid', message: normalizedMsg });
+    } finally {
+      setBusy(false);
     }
-    setConfirmAction({ type: 'import', json: text });
   };
 
   const executeConfirmedAction = async () => {
@@ -231,11 +296,24 @@ export function SettingsView() {
       } else if (confirmAction === 'clear_model_cache') {
         await clearModelCache();
         showStatusBanner('Background-removal model cache cleared.');
-      } else if (confirmAction.type === 'import') {
-        const res = await importBackup(confirmAction.json);
-        showStatusBanner(
-          `Restored ${res.garmentsCount} garments and ${res.wearEventsCount} wear logs.`
-        );
+      } else if (confirmAction === 'restore_cloud') {
+        await restoreFromCloudWithConfirm();
+      } else if (confirmAction.type === 'import_invalid') {
+        showStatusBanner(confirmAction.message);
+      } else if (confirmAction.type === 'import_ready') {
+        const res = await commitSmartImport(confirmAction.preview, importMode);
+        if (res.mode === 'replace') {
+          showStatusBanner(
+            `Restored ${res.addedCount} garments and ${res.wearEventsCount} wear logs.`
+          );
+        } else {
+          const extras: string[] = [];
+          if (res.skippedDuplicates > 0) extras.push(`${res.skippedDuplicates} duplicates skipped`);
+          if (res.thumbnailsGenerated > 0) extras.push(`${res.thumbnailsGenerated} thumbs generated`);
+          showStatusBanner(
+            `Imported ${res.addedCount} garment${res.addedCount === 1 ? '' : 's'}${extras.length ? ` (${extras.join(', ')})` : ''}.`
+          );
+        }
       }
       refreshStorageEstimate();
     } catch (err) {
@@ -303,11 +381,93 @@ export function SettingsView() {
         <input
           ref={fileInputRef}
           type="file"
-          accept="application/json,.json"
+          accept="application/json,application/zip,.json,.zip"
           onChange={(e) => void handleImportFile(e)}
           className="hidden"
-          aria-label="Select backup file"
+          aria-label="Select backup or smart import file"
         />
+
+        {/* Cloud Sync (Google Sheets + Private Drive) */}
+        <section aria-labelledby="settings-cloud-heading" className="space-y-2">
+          <h2 id="settings-cloud-heading" className="text-xs font-medium text-[#A1A1AA] px-1">
+            Cloud Sync (Google Sheets &amp; Drive)
+          </h2>
+          <div className="rounded-[20px] border border-white/[0.12] bg-[#0E0E10] p-4 space-y-3">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3 min-w-0">
+                <Cloud className="h-5 w-5 text-[#A1A1AA] shrink-0 mt-0.5" strokeWidth={1.5} />
+                <div className="min-w-0">
+                  <div className="text-sm text-[#FAFAFA]">
+                    {cloudSession.authenticated && cloudSession.user
+                      ? cloudSession.user.email
+                      : cloudSession.configured
+                        ? 'Google Cloud Backup & Sync'
+                        : 'Google Cloud Sync Not Configured'}
+                  </div>
+                  <div className="text-xs text-[#A1A1AA] mt-0.5 leading-relaxed">
+                    {cloudSession.authenticated
+                      ? cloudSyncStatus === 'syncing'
+                        ? 'Syncing metadata to Google Sheets and garment images to private Drive...'
+                        : cloudSyncStatus === 'offline'
+                          ? 'Offline — changes saved locally and will sync automatically when online.'
+                          : cloudSyncError
+                            ? cloudSyncError
+                            : lastSyncedAt
+                              ? `Synced at ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+                              : 'Connected — metadata in Google Sheets, private images in Drive.'
+                      : cloudSession.configured
+                        ? 'Store metadata in Google Sheets and private garment images in Drive app storage across devices.'
+                        : 'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server to enable Google sync.'}
+                  </div>
+                </div>
+              </div>
+
+              {cloudSession.configured && !cloudSession.authenticated && (
+                <a
+                  href="/api/auth/google/login?returnTo=/settings"
+                  className="min-h-[38px] px-4 rounded-full bg-[#FAFAFA] hover:bg-[#E7E5E4] text-xs font-medium text-[#050505] inline-flex items-center shrink-0 transition-colors"
+                >
+                  Sign in with Google
+                </a>
+              )}
+            </div>
+
+            {cloudSession.authenticated && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-white/[0.06]">
+                <button
+                  type="button"
+                  disabled={busy || cloudSyncStatus === 'syncing'}
+                  onClick={() => void triggerCloudSync()}
+                  className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-45 text-[11px] text-[#FAFAFA] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${cloudSyncStatus === 'syncing' ? 'animate-spin' : ''}`}
+                    strokeWidth={1.5}
+                  />
+                  Sync Now
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || cloudSyncStatus === 'syncing'}
+                  onClick={() => setConfirmAction('restore_cloud')}
+                  className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-45 text-[11px] text-[#FAFAFA] inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Restore from Cloud
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void signOutCloud()}
+                  className="min-h-[34px] px-3 rounded-full border border-white/[0.14] bg-white/[0.04] hover:bg-white/[0.09] disabled:opacity-45 text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] inline-flex items-center gap-1.5 cursor-pointer ml-auto"
+                >
+                  <LogOut className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  Sign out
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
 
         {/* Studio Mode */}
         <section aria-labelledby="settings-mode-heading" className="space-y-2">
@@ -369,12 +529,25 @@ export function SettingsView() {
             <button
               type="button"
               disabled={busy}
+              onClick={() => void handleExportZip()}
+              className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
+            >
+              <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
+                <FileArchive className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
+                Export ZIP Package
+              </span>
+              <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
               onClick={() => fileInputRef.current?.click()}
               className="w-full px-4 py-3.5 min-h-[52px] flex items-center justify-between gap-3 hover:bg-white/[0.04] transition-colors text-left cursor-pointer"
             >
               <span className="flex items-center gap-3 text-sm text-[#FAFAFA]">
                 <Upload className="h-4 w-4 text-[#A1A1AA]" strokeWidth={1.5} />
-                Import Backup
+                Smart Import (ZIP / JSON)
               </span>
               <ChevronRight className="h-4 w-4 text-[#52525B]" strokeWidth={1.5} />
             </button>
@@ -604,17 +777,78 @@ export function SettingsView() {
                   ? 'Reset all local data?'
                   : confirmAction === 'clear_model_cache'
                     ? 'Clear AI model cache?'
-                    : 'Replace local data with backup?'}
+                    : confirmAction === 'restore_cloud'
+                      ? 'Restore wardrobe from Google Cloud?'
+                      : confirmAction.type === 'import_invalid'
+                        ? 'Invalid import file'
+                        : 'Import garments or backup'}
             </h2>
-            <p className="text-xs text-[#A1A1AA] leading-relaxed">
-              {confirmAction === 'clear_wear'
-                ? 'This resets garment wear counts and removes all logged wear dates while keeping your clothes.'
-                : confirmAction === 'reset_all'
-                  ? 'This permanently deletes all saved garments, weekly plans, wear history, and settings from this browser.'
-                  : confirmAction === 'clear_model_cache'
-                    ? 'This frees ~50 MB of cached background-removal model files. Your clothes stay untouched, and the model re-downloads automatically if needed.'
-                    : 'Importing this backup replaces your current local garments, weekly plans, and wear history after validating the file.'}
-            </p>
+            {confirmAction === 'clear_wear' ||
+            confirmAction === 'reset_all' ||
+            confirmAction === 'clear_model_cache' ||
+            confirmAction === 'restore_cloud' ? (
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                {confirmAction === 'clear_wear'
+                  ? 'This resets garment wear counts and removes all logged wear dates while keeping your clothes.'
+                  : confirmAction === 'reset_all'
+                    ? 'This permanently deletes all saved garments, weekly plans, wear history, and settings from this browser.'
+                    : confirmAction === 'clear_model_cache'
+                      ? 'This frees ~50 MB of cached background-removal model files. Your clothes stay untouched, and the model re-downloads automatically if needed.'
+                      : 'This replaces your current local garments, plans, and wear logs with the snapshot stored in your Google Sheets & Drive account.'}
+              </p>
+            ) : confirmAction.type === 'import_invalid' ? (
+              <p className="text-xs text-[#A1A1AA] leading-relaxed">{confirmAction.message}</p>
+            ) : (
+              <div className="space-y-3 text-xs text-[#A1A1AA] leading-relaxed">
+                <p>
+                  <strong className="text-[#FAFAFA]">{confirmAction.fileName}</strong>:{' '}
+                  {confirmAction.preview.candidates.length} garment
+                  {confirmAction.preview.candidates.length === 1 ? '' : 's'} ready
+                  {confirmAction.preview.duplicateCount > 0
+                    ? ` (${confirmAction.preview.duplicateCount} duplicate detected)`
+                    : ''}
+                  {confirmAction.preview.wearEvents.length > 0
+                    ? `, ${confirmAction.preview.wearEvents.length} wear log(s)`
+                    : ''}
+                  .
+                </p>
+                {confirmAction.preview.skippedErrors.length > 0 && (
+                  <p className="text-[#E7E5E4]">
+                    Skipped {confirmAction.preview.skippedErrors.length} invalid entry(ies):{' '}
+                    {confirmAction.preview.skippedErrors[0]}
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setImportMode('append')}
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs text-left cursor-pointer ${
+                      importMode === 'append'
+                        ? 'border-[#FAFAFA] bg-white/[0.08] text-[#FAFAFA] font-medium'
+                        : 'border-white/[0.12] text-[#A1A1AA]'
+                    }`}
+                  >
+                    Append (skip duplicates)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImportMode('replace')}
+                    className={`min-h-[38px] px-3 rounded-xl border text-xs text-left cursor-pointer ${
+                      importMode === 'replace'
+                        ? 'border-[#FAFAFA] bg-white/[0.08] text-[#FAFAFA] font-medium'
+                        : 'border-white/[0.12] text-[#A1A1AA]'
+                    }`}
+                  >
+                    Replace entire wardrobe
+                  </button>
+                </div>
+                {importMode === 'replace' && (
+                  <p className="text-[11px] text-[#E7E5E4] border border-white/[0.12] rounded-xl p-2.5 bg-white/[0.03]">
+                    Warning: Replacing permanently deletes your current local wardrobe before importing.
+                  </p>
+                )}
+              </div>
+            )}
             <div className="flex items-center gap-2.5">
               <button
                 type="button"

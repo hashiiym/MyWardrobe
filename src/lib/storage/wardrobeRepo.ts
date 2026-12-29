@@ -9,6 +9,8 @@ import type {
   GarmentCategory,
   PatternType,
   StyleVibe,
+  SyncMetaRecord,
+  TombstoneRecord,
   Undertone,
   WearEvent,
   WeekPlan,
@@ -57,6 +59,14 @@ export interface SaveGarmentInput {
   pattern: PatternType;
   vibe: StyleVibe;
   notes: string;
+  imageHash?: string;
+  driveFileId?: string;
+  thumbDriveFileId?: string;
+  syncStatus?: 'local' | 'synced' | 'pending';
+  wearCount?: number;
+  lastWornAt?: number | null;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export type UpdateGarmentPatch = Partial<Omit<Garment, 'id' | 'createdAt' | 'wearCount' | 'lastWornAt'>>;
@@ -168,6 +178,8 @@ export async function saveGarment(input: SaveGarmentInput): Promise<Garment> {
   try {
     const db = getDb();
     const now = Date.now();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
     const garment: Garment = {
       id: input.id ?? createUuid(),
       name: input.name.trim().slice(0, 80) || 'Untitled Garment',
@@ -185,22 +197,29 @@ export async function saveGarment(input: SaveGarmentInput): Promise<Garment> {
       pattern: input.pattern,
       vibe: input.vibe,
       notes: input.notes.trim().slice(0, 160),
-      wearCount: 0,
-      lastWornAt: null,
-      createdAt: now,
-      updatedAt: now,
+      wearCount: input.wearCount ?? 0,
+      lastWornAt: input.lastWornAt ?? null,
+      createdAt,
+      updatedAt,
+      ...(input.imageHash ? { imageHash: input.imageHash } : {}),
+      ...(input.driveFileId ? { driveFileId: input.driveFileId } : {}),
+      ...(input.thumbDriveFileId ? { thumbDriveFileId: input.thumbDriveFileId } : {}),
+      syncStatus: input.syncStatus ?? 'pending',
     };
 
     let settingsTouched = false;
-    await db.transaction('rw', db.garments, db.settings, async () => {
+    await db.transaction('rw', db.garments, db.settings, db.tombstones, async () => {
       await db.garments.put(garment);
+      await db.tombstones.delete(garment.id).catch(() => {});
       const settings = (await db.settings.get('local')) ?? { ...DEFAULT_SETTINGS };
       if (garment.category === 'top' && !settings.selectedTopId) {
         settings.selectedTopId = garment.id;
+        settings.updatedAt = now;
         settingsTouched = true;
         await db.settings.put(settings);
       } else if (garment.category === 'bottom' && !settings.selectedBottomId) {
         settings.selectedBottomId = garment.id;
+        settings.updatedAt = now;
         settingsTouched = true;
         await db.settings.put(settings);
       }
@@ -295,11 +314,20 @@ export async function deleteGarment(id: string): Promise<void> {
   try {
     const db = getDb();
 
-    await db.transaction('rw', db.garments, db.weeks, db.settings, async () => {
+    await db.transaction('rw', db.garments, db.weeks, db.settings, db.tombstones, async () => {
       const existing = await db.garments.get(id);
       if (!existing) return;
 
       await db.garments.delete(id);
+      const driveFileIds = [existing.driveFileId, existing.thumbDriveFileId].filter(
+        (fid): fid is string => Boolean(fid)
+      );
+      await db.tombstones.put({
+        id,
+        entityType: 'garment',
+        deletedAt: Date.now(),
+        ...(driveFileIds.length > 0 ? { driveFileIds } : {}),
+      });
 
       // Reconcile settings & locks
       const settings = await db.settings.get('local');
@@ -316,6 +344,7 @@ export async function deleteGarment(id: string): Promise<void> {
           changed = true;
         }
         if (changed) {
+          settings.updatedAt = Date.now();
           await db.settings.put(settings);
         }
       }
@@ -516,7 +545,7 @@ export async function undoWear(dateKeyOrEventId: string): Promise<boolean> {
     const db = getDb();
     let removed = false;
 
-    await db.transaction('rw', db.garments, db.wearEvents, db.weeks, async () => {
+    await db.transaction('rw', db.garments, db.wearEvents, db.weeks, db.tombstones, async () => {
       const event =
         (await db.wearEvents.get(dateKeyOrEventId)) ??
         (await db.wearEvents.where('dateKey').equals(dateKeyOrEventId).first());
@@ -524,6 +553,11 @@ export async function undoWear(dateKeyOrEventId: string): Promise<boolean> {
       if (!event) return;
 
       await db.wearEvents.delete(event.id);
+      await db.tombstones.put({
+        id: event.id,
+        entityType: 'wearEvent',
+        deletedAt: Date.now(),
+      });
       removed = true;
 
       if (event.weekStart) {
@@ -571,6 +605,7 @@ export async function saveSettings(
         ...current,
         ...patch,
         id: 'local',
+        updatedAt: Date.now(),
       };
       await db.settings.put(next);
     });
@@ -607,15 +642,57 @@ export async function clearWearHistory(): Promise<void> {
 export async function resetAll(): Promise<void> {
   try {
     const db = getDb();
-    await db.transaction('rw', db.garments, db.weeks, db.wearEvents, db.settings, async () => {
-      await Promise.all([
-        db.garments.clear(),
-        db.weeks.clear(),
-        db.wearEvents.clear(),
-        db.settings.clear(),
-      ]);
-    });
+    await db.transaction(
+      'rw',
+      [db.garments, db.weeks, db.wearEvents, db.settings, db.tombstones, db.syncMeta],
+      async () => {
+        await Promise.all([
+          db.garments.clear(),
+          db.weeks.clear(),
+          db.wearEvents.clear(),
+          db.settings.clear(),
+          db.tombstones.clear(),
+          db.syncMeta.clear(),
+        ]);
+      }
+    );
     notifyRepoChanged();
+  } catch (err) {
+    wrapStorageError(err);
+  }
+}
+
+export async function getAllWeekPlans(): Promise<WeekPlan[]> {
+  try {
+    const db = getDb();
+    return await db.weeks.toArray();
+  } catch (err) {
+    wrapStorageError(err);
+  }
+}
+
+export async function getTombstones(): Promise<TombstoneRecord[]> {
+  try {
+    const db = getDb();
+    return await db.tombstones.toArray();
+  } catch (err) {
+    wrapStorageError(err);
+  }
+}
+
+export async function getSyncMeta(): Promise<SyncMetaRecord | null> {
+  try {
+    const db = getDb();
+    return (await db.syncMeta.get('cloud')) ?? null;
+  } catch (err) {
+    wrapStorageError(err);
+  }
+}
+
+export async function saveSyncMeta(meta: SyncMetaRecord): Promise<void> {
+  try {
+    const db = getDb();
+    await db.syncMeta.put(meta);
   } catch (err) {
     wrapStorageError(err);
   }

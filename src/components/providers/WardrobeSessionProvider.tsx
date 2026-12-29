@@ -24,6 +24,7 @@ import {
   DEFAULT_SETTINGS,
   getAllGarments,
   getSettings,
+  getSyncMeta,
   getWearEvents,
   getWeekPlan,
   markWorn as repoMarkWorn,
@@ -35,6 +36,9 @@ import {
   type MarkWornResult,
   type RepoChangeScope,
 } from '@/lib/storage/wardrobeRepo';
+import { defaultCloudAdapter } from '@/lib/cloud/googleClientAdapter';
+import { forceRestoreFromCloud, syncWithCloud } from '@/lib/cloud/syncEngine';
+import type { CloudSessionState } from '@/lib/cloud/types';
 import type {
   AppSettings,
   DisplayGarment,
@@ -74,10 +78,20 @@ interface DemoStudioState {
   bottomLocked: boolean;
 }
 
+export type CloudSyncState = 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
+
 interface WardrobeSessionContextValue {
   hydrated: boolean;
   repoReady: boolean;
   storageError: string | null;
+  cloudSession: CloudSessionState;
+  cloudSyncStatus: CloudSyncState;
+  lastSyncedAt: number | null;
+  cloudSyncError: string | null;
+  triggerCloudSync: () => Promise<void>;
+  restoreFromCloudWithConfirm: () => Promise<void>;
+  signOutCloud: () => Promise<void>;
+  refreshCloudSession: () => Promise<void>;
   onboardingComplete: boolean;
   allowVisionTagging: boolean;
   setAllowVisionTagging: (allow: boolean) => Promise<void>;
@@ -172,6 +186,19 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
   const pendingSettingsPatchRef = useRef<Partial<Omit<AppSettings, 'id'>>>({});
   const settingsFlushTimerRef = useRef<number | null>(null);
   const suppressNextSettingsReloadRef = useRef(0);
+
+  // Cloud session & automatic sync state (Google Sheets + Private Drive)
+  const [cloudSession, setCloudSession] = useState<CloudSessionState>({
+    configured: false,
+    authenticated: false,
+    provider: 'google-workspace',
+  });
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncState>('idle');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const cloudSyncDebounceRef = useRef<number | null>(null);
+  const cloudApplyingLocalRef = useRef(false);
+  const cloudAuthenticatedRef = useRef(false);
 
   // Isolated Demo state (never persisted into IndexedDB)
   const [demoStudio, setDemoStudio] = useState<DemoStudioState>(INITIAL_DEMO_STUDIO);
@@ -379,12 +406,120 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     [flushPendingSettings]
   );
 
+  const triggerCloudSync = useCallback(async () => {
+    if (!cloudAuthenticatedRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setCloudSyncStatus('offline');
+      return;
+    }
+
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+    cloudApplyingLocalRef.current = true;
+    try {
+      const res = await syncWithCloud(defaultCloudAdapter);
+      if (res.status === 'restored') {
+        setCloudSyncStatus('synced');
+        if (res.syncedAt) setLastSyncedAt(res.syncedAt);
+        showStatusBanner(
+          `Restored ${res.restoredCount ?? 0} garment${res.restoredCount === 1 ? '' : 's'} from Google Cloud.`
+        );
+      } else if (res.status === 'synced') {
+        setCloudSyncStatus('synced');
+        if (res.syncedAt) setLastSyncedAt(res.syncedAt);
+      } else if (res.status === 'offline') {
+        setCloudSyncStatus('offline');
+      } else if (res.status === 'unauthenticated') {
+        cloudAuthenticatedRef.current = false;
+        setCloudSession((prev) => ({ ...prev, authenticated: false, user: undefined }));
+        setCloudSyncStatus('idle');
+      } else {
+        setCloudSyncStatus('error');
+        setCloudSyncError(res.message ?? 'Cloud sync failed.');
+      }
+    } catch (err) {
+      setCloudSyncStatus('error');
+      setCloudSyncError(err instanceof Error ? err.message : 'Cloud sync failed.');
+    } finally {
+      window.setTimeout(() => {
+        cloudApplyingLocalRef.current = false;
+      }, 100);
+    }
+  }, [showStatusBanner]);
+
+  const scheduleAutoCloudSync = useCallback(() => {
+    if (!cloudAuthenticatedRef.current || cloudApplyingLocalRef.current) return;
+    if (cloudSyncDebounceRef.current !== null) {
+      window.clearTimeout(cloudSyncDebounceRef.current);
+    }
+    cloudSyncDebounceRef.current = window.setTimeout(() => {
+      cloudSyncDebounceRef.current = null;
+      void triggerCloudSync();
+    }, 1500);
+  }, [triggerCloudSync]);
+
+  const refreshCloudSession = useCallback(async () => {
+    try {
+      const [session, meta] = await Promise.all([
+        defaultCloudAdapter.getSession(),
+        getSyncMeta().catch(() => null),
+      ]);
+      cloudAuthenticatedRef.current = Boolean(session.configured && session.authenticated);
+      setCloudSession(session);
+      if (meta?.lastSyncedAt) setLastSyncedAt(meta.lastSyncedAt);
+      if (meta?.lastError) setCloudSyncError(meta.lastError);
+      if (cloudAuthenticatedRef.current) {
+        void triggerCloudSync();
+      }
+    } catch {
+      // Offline or session endpoint unreachable; local-first IDB continues cleanly
+    }
+  }, [triggerCloudSync]);
+
+  const restoreFromCloudWithConfirm = useCallback(async () => {
+    if (!cloudAuthenticatedRef.current) return;
+    setCloudSyncStatus('syncing');
+    setCloudSyncError(null);
+    cloudApplyingLocalRef.current = true;
+    try {
+      const res = await forceRestoreFromCloud(defaultCloudAdapter);
+      if (res.status === 'restored' || res.status === 'synced') {
+        setCloudSyncStatus('synced');
+        if (res.syncedAt) setLastSyncedAt(res.syncedAt);
+        showStatusBanner(
+          `Restored ${res.restoredCount ?? 0} garment${res.restoredCount === 1 ? '' : 's'} from Google Cloud.`
+        );
+      } else {
+        setCloudSyncStatus('error');
+        setCloudSyncError(res.message ?? 'Cloud restore failed.');
+        showStatusBanner(res.message ?? 'Cloud restore failed.');
+      }
+    } finally {
+      window.setTimeout(() => {
+        cloudApplyingLocalRef.current = false;
+      }, 100);
+    }
+  }, [showStatusBanner]);
+
+  const signOutCloud = useCallback(async () => {
+    await defaultCloudAdapter.signOut();
+    cloudAuthenticatedRef.current = false;
+    setCloudSession((prev) => ({ ...prev, authenticated: false, user: undefined }));
+    setCloudSyncStatus('idle');
+    setCloudSyncError(null);
+    showStatusBanner('Signed out of Google Cloud Sync. Local wardrobe preserved.');
+  }, [showStatusBanner]);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void loadFromRepo();
+      void refreshCloudSession();
     }, 0);
     const unsub = subscribeRepoChanges((scopes) => {
       void loadFromRepo(scopes);
+      if (!cloudApplyingLocalRef.current) {
+        scheduleAutoCloudSync();
+      }
     });
     const onHiddenFlush = () => {
       if (document.visibilityState === 'hidden') {
@@ -394,8 +529,14 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
     const onPageHideFlush = () => {
       void flushPendingSettings();
     };
+    const onOnlineSync = () => {
+      if (cloudAuthenticatedRef.current) {
+        void triggerCloudSync();
+      }
+    };
     document.addEventListener('visibilitychange', onHiddenFlush);
     window.addEventListener('pagehide', onPageHideFlush);
+    window.addEventListener('online', onOnlineSync);
 
     const cache = objectUrlCacheRef.current;
     const displayCache = displayGarmentCacheRef.current;
@@ -404,8 +545,12 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       if (settingsFlushTimerRef.current !== null) {
         window.clearTimeout(settingsFlushTimerRef.current);
       }
+      if (cloudSyncDebounceRef.current !== null) {
+        window.clearTimeout(cloudSyncDebounceRef.current);
+      }
       document.removeEventListener('visibilitychange', onHiddenFlush);
       window.removeEventListener('pagehide', onPageHideFlush);
+      window.removeEventListener('online', onOnlineSync);
       unsub();
       for (const entry of cache.values()) {
         URL.revokeObjectURL(entry.url);
@@ -414,7 +559,13 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       cache.clear();
       displayCache.clear();
     };
-  }, [flushPendingSettings, loadFromRepo]);
+  }, [
+    flushPendingSettings,
+    loadFromRepo,
+    refreshCloudSession,
+    scheduleAutoCloudSync,
+    triggerCloudSync,
+  ]);
 
   const completeOnboarding = useCallback(async () => {
     try {
@@ -820,6 +971,14 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       hydrated,
       repoReady,
       storageError,
+      cloudSession,
+      cloudSyncStatus,
+      lastSyncedAt,
+      cloudSyncError,
+      triggerCloudSync,
+      restoreFromCloudWithConfirm,
+      signOutCloud,
+      refreshCloudSession,
       onboardingComplete: realSettings.onboardingComplete,
       allowVisionTagging: realSettings.allowVisionTagging,
       setAllowVisionTagging,
@@ -857,6 +1016,14 @@ export function WardrobeSessionProvider({ children }: { children: React.ReactNod
       hydrated,
       repoReady,
       storageError,
+      cloudSession,
+      cloudSyncStatus,
+      lastSyncedAt,
+      cloudSyncError,
+      triggerCloudSync,
+      restoreFromCloudWithConfirm,
+      signOutCloud,
+      refreshCloudSession,
       realSettings.onboardingComplete,
       realSettings.allowVisionTagging,
       setAllowVisionTagging,

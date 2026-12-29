@@ -44,6 +44,26 @@ export interface Garment {
   lastWornAt: number | null;
   createdAt: number;
   updatedAt: number;
+  imageHash?: string;
+  driveFileId?: string;
+  thumbDriveFileId?: string;
+  syncStatus?: 'local' | 'synced' | 'pending';
+}
+
+export interface TombstoneRecord {
+  id: string;
+  entityType: 'garment' | 'week' | 'wearEvent';
+  deletedAt: number;
+  driveFileIds?: string[];
+}
+
+export interface SyncMetaRecord {
+  id: 'cloud';
+  provider: 'google-workspace' | 'supabase';
+  lastSyncedAt: number | null;
+  spreadsheetId?: string;
+  userEmail?: string;
+  lastError?: string | null;
 }
 
 /**
@@ -91,6 +111,7 @@ export interface AppSettings {
   selectedBottomId: string | null;
   topLocked: boolean;
   bottomLocked: boolean;
+  updatedAt?: number;
 }
 
 export const COLLEGE_DAYS: readonly CollegeDay[] = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
